@@ -1,10 +1,16 @@
 """
 触发逻辑与状态持久化（多产品：积存金 / 易存金）。
 
+告警节流规则：
+- 每个产品 10 分钟内（`alert.cooldown_seconds`，默认 600 秒）最多推送一次告警；
+- 冷却期内出现小幅突破（新高/新低）不立即推送，持续记录极值，等冷却结束后补报；
+- 例外：若本次极值相对「上次已报告的极值」涨/跌超过 `alert.jump_alert_diff`
+  （默认 1.0 元/克），则不受冷却限制，立即推送。
+
+其它：
 - 每个产品各自用每轮最新价累计当日高/低，不采信数据源的 high/low 字段
-- 新高 / 新低 各自独立冷却，避免极值附近震荡反复轰炸
 - 日切按「交易日」重置（09:10 开始，次日 02:30 结束），隔夜时段不误切
-- 交易日首个时段开盘后 5 分钟内的首轮取数，额外给出一条「今日开盘」播报
+- 交易日开盘后 5 分钟内的首轮取数，额外给出一条「今日开盘」播报
 - 状态写入 state.json，进程重启不丢：
     {"date": "YYYY-MM-DD", "products": {"jicunjin": {...}, "yicunjin": {...}}}
 """
@@ -20,6 +26,8 @@ log = logging.getLogger("datamonitor")
 
 # 开盘播报窗口：开盘后 5 分钟内才播报，盘中重启不补发
 OPEN_NOTICE_SECONDS = 300
+DEFAULT_COOLDOWN_SECONDS = 600
+DEFAULT_JUMP_DIFF = 1.0
 
 
 def load_state(path):
@@ -112,7 +120,8 @@ def evaluate(data, state, config, now=None):
 
     now = now or datetime.now()
     alert_cfg = config.get("alert", {})
-    cooldown = alert_cfg.get("cooldown_seconds", 300)
+    cooldown = alert_cfg.get("cooldown_seconds", DEFAULT_COOLDOWN_SECONDS)
+    jump_diff = alert_cfg.get("jump_alert_diff", DEFAULT_JUMP_DIFF)
     tolerance = alert_cfg.get("price_tolerance", 0.01)
     schedule = config.get("schedule", {})
     today = trading_calendar.trading_date(now, schedule).isoformat()
@@ -139,35 +148,59 @@ def evaluate(data, state, config, now=None):
             pstate.update({
                 "seen_high": price,
                 "seen_low": price,
-                "last_high_alert_ts": 0,
-                "last_low_alert_ts": 0,
+                "reported_high": price,
+                "reported_low": price,
+                "last_alert_ts": 0,
             })
+        # 兼容旧状态文件字段缺失
+        pstate.setdefault("reported_high", pstate["seen_high"])
+        pstate.setdefault("reported_low", pstate["seen_low"])
+        pstate.setdefault("last_alert_ts", 0)
 
-        # 创当日新高
-        if price > _break_price(pstate["seen_high"], tolerance):
+        if price > pstate["seen_high"]:
             pstate["seen_high"] = price
-            if now_ts - pstate.get("last_high_alert_ts", 0) >= cooldown:
-                pstate["last_high_alert_ts"] = now_ts
-                alerts.append({"type": "high", "label": f"{name} 创当日新高",
-                               "price": price, "product": key})
-
-        # 创当日新低
-        if price < _break_price(pstate["seen_low"], tolerance, up=False):
+        if price < pstate["seen_low"]:
             pstate["seen_low"] = price
-            if now_ts - pstate.get("last_low_alert_ts", 0) >= cooldown:
-                pstate["last_low_alert_ts"] = now_ts
-                alerts.append({"type": "low", "label": f"{name} 创当日新低",
-                               "price": price, "product": key})
 
-        # 可选：自定义关键价位（可按产品 key 单独配置，或统一数值）
-        buy_below = _level(alert_cfg.get("buy_below"), key)
-        if buy_below and price <= buy_below:
-            alerts.append({"type": "buy", "label": f"{name} 跌至买入价 {buy_below}",
-                           "price": price, "product": key})
-        sell_above = _level(alert_cfg.get("sell_above"), key)
-        if sell_above and price >= sell_above:
-            alerts.append({"type": "sell", "label": f"{name} 涨至卖出价 {sell_above}",
-                           "price": price, "product": key})
+        high_gap = pstate["seen_high"] - pstate["reported_high"]
+        low_gap = pstate["reported_low"] - pstate["seen_low"]
+        high_break = high_gap > tolerance
+        low_break = low_gap > tolerance
+        cooldown_ok = now_ts - pstate["last_alert_ts"] >= cooldown
+        alert_sent = False
+
+        if high_break or low_break:
+            jump_hit = ((high_break and high_gap > jump_diff)
+                        or (low_break and low_gap > jump_diff))
+            if cooldown_ok or jump_hit:
+                if high_break and (not low_break or high_gap >= low_gap):
+                    pstate["reported_high"] = pstate["seen_high"]
+                    alerts.append({"type": "high", "label": f"{name} 创当日新高",
+                                   "price": _round2(pstate["seen_high"]), "product": key})
+                else:
+                    pstate["reported_low"] = pstate["seen_low"]
+                    alerts.append({"type": "low", "label": f"{name} 创当日新低",
+                                   "price": _round2(pstate["seen_low"]), "product": key})
+                pstate["last_alert_ts"] = now_ts
+                alert_sent = True
+            else:
+                log.debug("%s 极值突破处于冷却期，等待补报（高差=%.2f 低差=%.2f）",
+                          name, high_gap, low_gap)
+
+        # 可选：自定义关键价位（同样受 10 分钟冷却约束，可按产品 key 单独配置或统一数值）
+        if not alert_sent and cooldown_ok:
+            buy_below = _level(alert_cfg.get("buy_below"), key)
+            if buy_below and price <= buy_below:
+                alerts.append({"type": "buy", "label": f"{name} 跌至买入价 {buy_below}",
+                               "price": price, "product": key})
+                alert_sent = True
+            sell_above = _level(alert_cfg.get("sell_above"), key)
+            if sell_above and price >= sell_above:
+                alerts.append({"type": "sell", "label": f"{name} 涨至卖出价 {sell_above}",
+                               "price": price, "product": key})
+                alert_sent = True
+            if alert_sent:
+                pstate["last_alert_ts"] = now_ts
 
         quote["range_high"] = _round2(pstate["seen_high"])
         quote["range_low"] = _round2(pstate["seen_low"])

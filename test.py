@@ -5,7 +5,7 @@ from datetime import date, datetime, timedelta
 import trading_calendar as tc
 import trigger
 
-# ---- 新建行交易时段配置（本地测试用简化版，不依赖外部库） ----
+# ---- 建行交易时段配置（本地测试用简化版） ----
 SCHED = {
     "open_time": "09:10",
     "close_time": "02:30",
@@ -13,13 +13,13 @@ SCHED = {
         ["2026-12-25 15:30", "2026-12-28 09:10"],
         ["2026-12-31 15:30", "2027-01-04 09:10"],
     ],
-    "use_cn_calendar": False,
     "holidays": [],
 }
 
 CFG = {
     "alert": {
-        "cooldown_seconds": 300,
+        "cooldown_seconds": 600,
+        "jump_alert_diff": 1.0,
         "price_tolerance": 0.01,
         "buy_below": None,
         "sell_above": None,
@@ -44,7 +44,16 @@ def make_data(*quotes):
             make_quote("jicunjin", 784.42, "积存金", "主动积存价", "赎回价"),
             make_quote("yicunjin", 798.30, "易存金", "买入价", "回购价"),
         )
-    return {"ts": "2026-12-25 10:00:00", "products": list(quotes)}
+    return {"ts": "2026-12-24 10:00:00", "products": list(quotes)}
+
+
+def one_product_state(key, high, low, reported_high=None, reported_low=None, last_alert_ts=0):
+    return {"date": "2026-12-24", "products": {key: {
+        "seen_high": high, "seen_low": low,
+        "reported_high": high if reported_high is None else reported_high,
+        "reported_low": low if reported_low is None else reported_low,
+        "last_alert_ts": last_alert_ts,
+    }}}
 
 
 def run():
@@ -56,132 +65,160 @@ def run():
     assert a == [], f"日切首轮不应告警: {a}"
     p = state["products"]
     assert p["jicunjin"]["seen_high"] == 784.42 and p["yicunjin"]["seen_low"] == 798.30, state
+    assert p["jicunjin"]["reported_high"] == 784.42, state
     print("✅ 1 日切初始化（双产品各自取当前价为基准）")
 
-    # 2. 积存金刷新当日新高 -> 仅该产品告警
+    # 2. 首次突破当日新高 -> 告警（同时开启 10 分钟冷却）
     a = trigger.evaluate(make_data(
-        make_quote("jicunjin", 790.00, "积存金"),
+        make_quote("jicunjin", 785.00, "积存金"),
         make_quote("yicunjin", 798.30, "易存金"),
     ), state, CFG, now=t0 + timedelta(seconds=15))
     assert len(a) == 1 and a[0]["type"] == "high" and a[0]["product"] == "jicunjin", a
+    pj = state["products"]["jicunjin"]
+    assert pj["reported_high"] == 785.00 and pj["last_alert_ts"] == (t0 + timedelta(seconds=15)).timestamp(), pj
     assert "积存金" in a[0]["label"], a
-    print("✅ 2 积存金创当日新高告警")
+    print("✅ 2 积存金创当日新高告警（进入冷却）")
 
-    # 3. 冷却期内再创新高 -> 不告警，但基准已更新
+    # 3. 冷却期内小幅突破（<1 元）-> 暂缓，只更新 seen 极值，更新 reported 不变
     a = trigger.evaluate(make_data(
-        make_quote("jicunjin", 792.00, "积存金"),
+        make_quote("jicunjin", 785.50, "积存金"),
         make_quote("yicunjin", 798.30, "易存金"),
     ), state, CFG, now=t0 + timedelta(seconds=60))
-    assert a == [], f"冷却期内不应告警: {a}"
-    assert state["products"]["jicunjin"]["seen_high"] == 792.00, state
-    print("✅ 3 冷却期抑制重复告警")
+    assert a == [], f"冷却期内小幅突破不应告警: {a}"
+    assert pj["seen_high"] == 785.50 and pj["reported_high"] == 785.00, pj
+    print("✅ 3 冷却期内小幅突破暂缓报告")
 
-    # 4. 冷却期过后再创新高 -> 告警
+    # 4. 冷却期内差价超过 1 元 -> 例外立即告警
     a = trigger.evaluate(make_data(
-        make_quote("jicunjin", 794.00, "积存金"),
+        make_quote("jicunjin", 786.60, "积存金"),
         make_quote("yicunjin", 798.30, "易存金"),
-    ), state, CFG, now=t0 + timedelta(seconds=400))
+    ), state, CFG, now=t0 + timedelta(seconds=120))
+    assert len(a) == 1 and a[0]["type"] == "high" and a[0]["price"] == 786.60, a
+    assert pj["reported_high"] == 786.60, pj
+    assert pj["last_alert_ts"] == (t0 + timedelta(seconds=120)).timestamp(), pj
+    print("✅ 4 冷却期内涨超 1 元立即告警")
+
+    # 5. 冷却期结束后，无需再创新价也补报未推送的突破
+    a = trigger.evaluate(make_data(
+        make_quote("jicunjin", 787.10, "积存金"),
+        make_quote("yicunjin", 798.30, "易存金"),
+    ), state, CFG, now=t0 + timedelta(seconds=180))
+    assert a == [] and pj["seen_high"] == 787.10 and pj["reported_high"] == 786.60, (a, pj)
+    a = trigger.evaluate(make_data(
+        make_quote("jicunjin", 787.10, "积存金"),
+        make_quote("yicunjin", 798.30, "易存金"),
+    ), state, CFG, now=t0 + timedelta(seconds=120 + 601))
+    assert len(a) == 1 and a[0]["type"] == "high" and a[0]["price"] == 787.10, a
+    assert pj["reported_high"] == 787.10, pj
+    print("✅ 5 冷却结束后补报待报告突破")
+
+    # 6. 全局 10 分钟一次：新高告警后，冷却内的小幅新低也不推送
+    st = {}
+    trigger.evaluate(make_data(make_quote("jicunjin", 784.00, "积存金")), st, CFG, now=t0)
+    a = trigger.evaluate(make_data(make_quote("jicunjin", 787.00, "积存金")), st, CFG,
+                         now=t0 + timedelta(seconds=10))
     assert len(a) == 1 and a[0]["type"] == "high", a
-    print("✅ 4 冷却期后恢复告警")
+    a = trigger.evaluate(make_data(make_quote("jicunjin", 783.50, "积存金")), st, CFG,
+                         now=t0 + timedelta(seconds=30))
+    ps = st["products"]["jicunjin"]
+    assert a == [] and ps["seen_low"] == 783.50 and ps["reported_low"] == 784.00, (a, ps)
+    print("✅ 6 同产品 10 分钟内最多一次告警")
 
-    # 5. 易存金创新高、积存金创新低 -> 两条独立告警
-    a = trigger.evaluate(make_data(
-        make_quote("jicunjin", 780.00, "积存金"),
-        make_quote("yicunjin", 805.00, "易存金"),
-    ), state, CFG, now=t0 + timedelta(seconds=420))
-    types = {(x["product"], x["type"]) for x in a}
-    assert types == {("jicunjin", "low"), ("yicunjin", "high")}, a
-    print("✅ 5 双产品独立高低告警")
+    # 7. 新低差价超过 1 元 -> 立即告警
+    st = {}
+    trigger.evaluate(make_data(make_quote("jicunjin", 784.42, "积存金")), st, CFG, now=t0)
+    a = trigger.evaluate(make_data(make_quote("jicunjin", 782.90, "积存金")), st, CFG,
+                         now=t0 + timedelta(seconds=10))
+    assert len(a) == 1 and a[0]["type"] == "low", a
+    a = trigger.evaluate(make_data(make_quote("jicunjin", 782.50, "积存金")), st, CFG,
+                         now=t0 + timedelta(seconds=70))
+    assert a == [] and st["products"]["jicunjin"]["seen_low"] == 782.50, a
+    a = trigger.evaluate(make_data(make_quote("jicunjin", 781.50, "积存金")), st, CFG,
+                         now=t0 + timedelta(seconds=130))
+    assert len(a) == 1 and a[0]["type"] == "low" and a[0]["price"] == 781.50, a
+    print("✅ 7 新低冷却与跌超 1 元立即告警")
 
-    # 6. 无变化 -> 不告警
+    # 8. 双产品独立：易存金创新高不影响积存金
+    st = {}
+    trigger.evaluate(make_data(), st, CFG, now=t0)
     a = trigger.evaluate(make_data(
-        make_quote("jicunjin", 780.00, "积存金"),
-        make_quote("yicunjin", 805.00, "易存金"),
-    ), state, CFG, now=t0 + timedelta(seconds=440))
+        make_quote("jicunjin", 784.42, "积存金"),
+        make_quote("yicunjin", 800.30, "易存金"),
+    ), st, CFG, now=t0 + timedelta(seconds=60))
+    assert len(a) == 1 and a[0]["product"] == "yicunjin" and a[0]["type"] == "high", a
+    assert st["products"]["jicunjin"]["seen_high"] == 784.42, st
+    print("✅ 8 双产品独立判定")
+
+    # 9. 无变化 -> 不告警
+    a = trigger.evaluate(make_data(
+        make_quote("jicunjin", 784.42, "积存金"),
+        make_quote("yicunjin", 800.30, "易存金"),
+    ), st, CFG, now=t0 + timedelta(seconds=90))
     assert a == [], f"无变化不应告警: {a}"
-    print("✅ 6 无变化不告警")
+    print("✅ 9 无变化不告警")
 
-    # 7. 跨交易日 -> 重置基准，不告警
+    # 10. 跨交易日 -> 重置基准，不告警
     a = trigger.evaluate(make_data(
         make_quote("jicunjin", 770.00, "积存金"),
         make_quote("yicunjin", 800.00, "易存金"),
-    ), state, CFG, now=t0 + timedelta(days=1))
-    assert a == [] and state["products"]["jicunjin"]["seen_high"] == 770.00, (a, state)
-    print("✅ 7 跨交易日重置")
+    ), st, CFG, now=t0 + timedelta(days=1))
+    assert a == [] and st["products"]["jicunjin"]["seen_high"] == 770.00, (a, st)
+    print("✅ 10 跨交易日重置")
 
-    # 8. 隔夜时段（凌晨 01:00）仍属前一交易日，不误切基准
-    st = {"date": "2026-12-24", "products": {
-        "jicunjin": {"seen_high": 790.00, "seen_low": 780.00,
-                     "last_high_alert_ts": 0, "last_low_alert_ts": 0},
-        "yicunjin": {"seen_high": 805.00, "seen_low": 800.00,
-                     "last_high_alert_ts": 0, "last_low_alert_ts": 0},
-    }}
-    a = trigger.evaluate(make_data(
-        make_quote("jicunjin", 785.00, "积存金"),
-        make_quote("yicunjin", 802.00, "易存金"),
-    ), st, CFG, now=datetime(2026, 12, 25, 1, 0, 0))
+    # 11. 隔夜时段（凌晨 01:00）仍属前一交易日，不误切基准
+    st = one_product_state("jicunjin", 790.00, 780.00)
+    a = trigger.evaluate(make_data(make_quote("jicunjin", 785.00, "积存金")), st, CFG,
+                         now=datetime(2026, 12, 25, 1, 0, 0))
     assert a == [] and st["date"] == "2026-12-24", (a, st)
-    print("✅ 8 隔夜时段不跨日误切")
+    print("✅ 11 隔夜时段不跨日误切")
 
-    # 9. 开盘窗口内首轮 -> 开盘播报
+    # 12. 开盘窗口内首轮 -> 开盘播报
     st = {}
     a = trigger.evaluate(make_data(), st, CFG, now=datetime(2026, 12, 24, 9, 12, 0))
     assert [x["type"] for x in a] == ["open"], a
-    print("✅ 9 开盘后 5 分钟内首轮播报")
+    print("✅ 12 开盘后 5 分钟内首轮播报")
 
-    # 10. 开盘窗口外启动 -> 不补发播报
+    # 13. 开盘窗口外启动 -> 不补发播报
     st = {}
     a = trigger.evaluate(make_data(), st, CFG, now=datetime(2026, 12, 24, 9, 20, 0))
     assert a == [], f"窗口外不应播报: {a}"
-    print("✅ 10 盘中启动不补发开盘播报")
+    print("✅ 13 盘中启动不补发开盘播报")
 
-    # 11. 自定义买入价支持按产品分别配置
-    cfg11 = dict(CFG, alert=dict(CFG["alert"], buy_below={"jicunjin": 781}))
-    st11 = {"date": "2026-12-24", "products": {
-        "jicunjin": {"seen_high": 790.00, "seen_low": 785.00,
-                     "last_high_alert_ts": 0, "last_low_alert_ts": 0},
-        "yicunjin": {"seen_high": 805.00, "seen_low": 800.00,
-                     "last_high_alert_ts": 0, "last_low_alert_ts": 0},
+    # 14. 自定义买入价支持按产品分别配置，且受冷却约束
+    cfg14 = dict(CFG, alert=dict(CFG["alert"], buy_below={"jicunjin": 781}))
+    st = {"date": "2026-12-24", "products": {
+        "jicunjin": {"seen_high": 790.00, "seen_low": 780.00,
+                     "reported_high": 790.00, "reported_low": 780.00, "last_alert_ts": 0},
+        "yicunjin": {"seen_high": 805.00, "seen_low": 780.00,
+                     "reported_high": 805.00, "reported_low": 780.00, "last_alert_ts": 0},
     }}
     a = trigger.evaluate(make_data(
         make_quote("jicunjin", 780.00, "积存金"),
         make_quote("yicunjin", 780.00, "易存金"),
-    ), st11, cfg11, now=t0)
+    ), st, cfg14, now=t0)
     buys = [x for x in a if x["type"] == "buy"]
     assert len(buys) == 1 and buys[0]["product"] == "jicunjin", a
-    print("✅ 11 自定义买入价按产品生效")
+    a = trigger.evaluate(make_data(
+        make_quote("jicunjin", 780.00, "积存金"),
+        make_quote("yicunjin", 780.00, "易存金"),
+    ), st, cfg14, now=t0 + timedelta(seconds=60))
+    assert a == [], f"自定义价位同样受冷却约束: {a}"
+    print("✅ 14 自定义买入价按产品生效且受冷却")
 
-    # 12. 价格精度：小数不再被 int() 截断
-    cfg12 = dict(CFG, alert=dict(CFG["alert"], price_tolerance=0.001))
-    st12 = {"date": "2026-12-24", "products": {
-        "jicunjin": {"seen_high": 784.40, "seen_low": 784.00,
-                     "last_high_alert_ts": 0, "last_low_alert_ts": 0},
-    }}
-    a = trigger.evaluate(make_data(make_quote("jicunjin", 784.41, "积存金")),
-                         st12, cfg12, now=t0)
+    # 15. 精度识别与监控高低回写
+    cfg15 = dict(CFG, alert=dict(CFG["alert"], price_tolerance=0.001))
+    st = one_product_state("jicunjin", 784.40, 784.00)
+    d15 = make_data(make_quote("jicunjin", 784.41, "积存金"))
+    a = trigger.evaluate(d15, st, cfg15, now=t0)
     assert len(a) == 1 and a[0]["type"] == "high", f"0.01 级变化应被识别: {a}"
-    print("✅ 12 小数精度识别")
-
-    # 13. 消息展示的高/低取监控值，而非数据源字段
-    st13 = {"date": "2026-12-24", "products": {
-        "jicunjin": {"seen_high": 790.00, "seen_low": 780.00,
-                     "last_high_alert_ts": 0, "last_low_alert_ts": 0},
-        "yicunjin": {"seen_high": 805.00, "seen_low": 800.00,
-                     "last_high_alert_ts": 0, "last_low_alert_ts": 0},
-    }}
-    d13 = make_data(make_quote("jicunjin", 785.00, "积存金"),
-                    make_quote("yicunjin", 802.00, "易存金"))
-    trigger.evaluate(d13, st13, CFG, now=t0)
-    q13 = {q["key"]: q for q in d13["products"]}
-    assert (q13["jicunjin"]["range_high"], q13["jicunjin"]["range_low"]) == (790.00, 780.00), q13
-    assert (q13["yicunjin"]["range_high"], q13["yicunjin"]["range_low"]) == (805.00, 800.00), q13
-    print("✅ 13 消息高/低取监控值")
+    assert (d15["products"][0]["range_high"], d15["products"][0]["range_low"]) == (784.41, 784.00), d15
+    print("✅ 15 小数精度识别与监控高低回写")
 
     print("\n🎉 全部 trigger 测试通过")
 
 
 def run_calendar():
-    # 常规交易日：无午休，09:10-次日02:30 连续
+    # 16. 常规交易时段：无午休，09:10-次日02:30 连续
     assert tc.is_market_open(datetime(2026, 12, 24, 10, 0), SCHED) is True
     assert tc.is_market_open(datetime(2026, 12, 24, 12, 0), SCHED) is True, "无午休"
     assert tc.is_market_open(datetime(2026, 12, 24, 21, 0), SCHED) is True, "夜间开市"
@@ -189,9 +226,9 @@ def run_calendar():
     assert tc.is_market_open(datetime(2026, 12, 25, 2, 40), SCHED) is False, "每日日切休市"
     assert tc.is_market_open(datetime(2026, 12, 24, 9, 9), SCHED) is False, "09:10 前未开盘"
     assert tc.is_market_open(datetime(2026, 12, 24, 9, 10), SCHED) is True, "09:10 开盘"
-    print("✅ 14 常规交易时段（含夜盘与每日日切）")
+    print("✅ 16 常规交易时段（含夜盘与每日日切）")
 
-    # 官方暂停窗口：圣诞、元旦
+    # 17. 官方暂停窗口：圣诞、元旦
     assert tc.is_market_open(datetime(2026, 12, 25, 15, 29), SCHED) is True
     assert tc.is_market_open(datetime(2026, 12, 25, 15, 30), SCHED) is False, "圣诞前提前收盘"
     assert tc.is_market_open(datetime(2026, 12, 26, 1, 0), SCHED) is False, "暂停窗口内"
@@ -199,48 +236,49 @@ def run_calendar():
     assert tc.is_market_open(datetime(2026, 12, 28, 9, 10), SCHED) is True, "暂停结束恢复"
     assert tc.is_market_open(datetime(2027, 1, 1, 10, 0), SCHED) is False, "元旦暂停"
     assert tc.is_market_open(datetime(2027, 1, 4, 9, 10), SCHED) is True, "元旦后恢复"
-    print("✅ 15 节假日暂停窗口（提前收盘/恢复时刻）")
+    print("✅ 17 节假日暂停窗口（提前收盘/恢复时刻）")
 
-    # 周末规则
+    # 18. 周末规则
     assert tc.is_market_open(datetime(2027, 1, 9, 1, 0), SCHED) is True, "周六凌晨承接周五"
     assert tc.is_market_open(datetime(2027, 1, 9, 4, 0), SCHED) is False, "周六白天休市"
     assert tc.is_market_open(datetime(2027, 1, 10, 10, 0), SCHED) is False, "周日休市"
     assert tc.is_market_open(datetime(2027, 1, 11, 8, 0), SCHED) is False, "周一开盘前"
     assert tc.is_market_open(datetime(2027, 1, 11, 9, 10), SCHED) is True, "周一开盘"
-    print("✅ 16 周末与周一开盘规则")
+    print("✅ 18 周末与周一开盘规则")
 
-    # 交易日判定
+    # 19. 交易日判定
     assert tc.is_trading_day(date(2026, 12, 28), SCHED) is True
     assert tc.is_trading_day(date(2026, 12, 31), SCHED) is True, "提前收盘日仍为交易日"
     assert tc.is_trading_day(date(2027, 1, 1), SCHED) is False, "暂停窗口内非交易日"
     assert tc.is_trading_day(date(2027, 1, 9), SCHED) is False, "周六非交易日"
     assert tc.day_status_text(date(2026, 12, 26), SCHED) == "否（周末休市）"
-    print("✅ 17 交易日判定")
+    print("✅ 19 交易日判定")
 
-    # 交易日归属（隔夜盘算前一日）
+    # 20. 交易日归属（隔夜盘算前一日）
     assert tc.trading_date(datetime(2026, 12, 26, 1, 0), SCHED) == date(2026, 12, 25)
     assert tc.trading_date(datetime(2026, 12, 25, 9, 10), SCHED) == date(2026, 12, 25)
-    print("✅ 18 交易日归属")
+    print("✅ 20 交易日归属")
 
-    # 距下次开盘
+    # 21. 距下次开盘
     assert tc.seconds_to_next_open(datetime(2026, 12, 24, 10, 0), SCHED) == 1
     assert tc.seconds_to_next_open(datetime(2026, 12, 24, 3, 0), SCHED) == 6 * 3600 + 10 * 60
     assert tc.seconds_to_next_open(datetime(2026, 12, 25, 15, 30), SCHED) == 65 * 3600 + 40 * 60
     assert tc.seconds_to_next_open(datetime(2027, 1, 9, 10, 0), SCHED) == 47 * 3600 + 10 * 60
-    print("✅ 19 距下次开盘计算")
+    print("✅ 21 距下次开盘计算")
 
-    # 市场状态文案
+    # 22. 市场状态文案
     assert tc.window_status_text(datetime(2026, 12, 24, 10, 0), SCHED) == "交易中"
     assert tc.window_status_text(datetime(2026, 12, 25, 16, 0), SCHED) == "节假日暂停交易"
     assert tc.window_status_text(datetime(2027, 1, 9, 10, 0), SCHED) == "周末休市"
     assert tc.window_status_text(datetime(2027, 1, 11, 8, 0), SCHED) == "未开盘"
-    print("✅ 20 市场状态文案")
+    print("✅ 22 市场状态文案")
 
-    # 无暂停窗口时的法定节假日兜底（不依赖 chinese_calendar）
+    # 23. 自定义节假日兜底（已移除 chinese_calendar 依赖）
     sched_custom = dict(SCHED, paused_windows=[], holidays=["2027-05-03"])
     assert tc.is_market_open(datetime(2027, 5, 3, 10, 0), sched_custom) is False
     assert tc.is_market_open(datetime(2027, 5, 4, 10, 0), sched_custom) is True
-    print("✅ 21 自定义节假日兜底")
+    assert not hasattr(tc, "_cc"), "不应再依赖 chinese_calendar"
+    print("✅ 23 自定义节假日兜底（无第三方日历库）")
 
     print("\n🎉 全部交易日历测试通过")
 
@@ -265,7 +303,7 @@ def run_qq_channel():
             self.end_headers()
             self.wfile.write(b'{"status":"ok","retcode":0}')
 
-        def log_message(self, *args):  # 静音 HTTP 日志
+        def log_message(self, *args):
             pass
 
     server = HTTPServer(("127.0.0.1", 0), Handler)
@@ -307,23 +345,20 @@ def run_qq_channel():
     assert "积存金 创当日新高" in msg and "784.42" in msg and "798.30" in msg, msg
     user_body = [b for p, _, b in received if p.endswith("send_private_msg")][0]
     assert user_body["user_id"] == 654321, user_body
-    print("✅ 22 QQ(OneBot) 群/私聊推送与鉴权（双产品行情）")
+    print("✅ 24 QQ(OneBot) 群/私聊推送与鉴权（双产品行情）")
 
-    # 纯文本样式不应包含 markdown 标记
     text = notifier.build_message(alerts, data, "text")
     assert "**" not in text and "> " not in text and "积存金 创当日新高" in text
-    print("✅ 23 QQ 纯文本样式渲染")
+    print("✅ 25 QQ 纯文本样式渲染")
 
-    # 开盘播报为独立模板，不含「创新高」字样
     opening = notifier.build_opening_message(data, "text")
     assert "今日开盘" in opening and "创新高" not in opening and "784.42" in opening
-    print("✅ 24 开盘播报模板")
+    print("✅ 26 开盘播报模板")
 
-    # 未配置目标时应安全跳过
     empty_cfg = {"notify": {"qq": {"enabled": True, "api_base": "http://127.0.0.1:1",
                                    "access_token": "x", "targets": {}}}}
     assert notifier.notify(alerts, data, empty_cfg) is False, "未配置目标不应发送"
-    print("✅ 25 未配置目标时安全跳过")
+    print("✅ 27 未配置目标时安全跳过")
 
     print("\n🎉 全部 QQ 通道测试通过")
 
@@ -354,7 +389,7 @@ def run_qq_bot():
             self.end_headers()
             self.wfile.write(b'{"status":"ok","retcode":0}')
 
-        def log_message(self, *args):   # 静音 HTTP 日志
+        def log_message(self, *args):
             pass
 
     napcat = HTTPServer(("127.0.0.1", 0), NapCat)
@@ -369,8 +404,8 @@ def run_qq_bot():
                    date=today, time="14:19:05", time_is_fetch=True),
     )
     cfg = {
-        "alert": {"cooldown_seconds": 300, "price_tolerance": 0.01,
-                  "buy_below": None, "sell_above": None},
+        "alert": {"cooldown_seconds": 600, "jump_alert_diff": 1.0,
+                  "price_tolerance": 0.01, "buy_below": None, "sell_above": None},
         "schedule": SCHED,
         "notify": {"qq": {
             "enabled": True, "api_base": f"http://127.0.0.1:{napcat_port}",
@@ -384,14 +419,13 @@ def run_qq_bot():
         "date": today,
         "products": {
             "jicunjin": {"seen_high": 784.50, "seen_low": 780.00,
-                         "last_high_alert_ts": 0, "last_low_alert_ts": 0},
+                         "reported_high": 784.50, "reported_low": 780.00, "last_alert_ts": 0},
             "yicunjin": {"seen_high": 800.00, "seen_low": 795.00,
-                         "last_high_alert_ts": 0, "last_low_alert_ts": 0},
+                         "reported_high": 800.00, "reported_low": 795.00, "last_alert_ts": 0},
         },
     }
 
     def trigger(event, expect=1, settle=0.6):
-        """发送一条上报，返回 (HTTP 状态码, 期间收到的回复列表)。"""
         before = len(received)
         req = urllib.request.Request(
             f"http://127.0.0.1:{bot.port}/",
@@ -415,7 +449,6 @@ def run_qq_bot():
         assert bot.start() is True, "查询服务应启动成功"
         try:
             with mock.patch.object(qq_bot.collector, "fetch_all", return_value=quote):
-                # 群聊 @ 机器人后发指令
                 status, replies = trigger({
                     "post_type": "message", "message_type": "group", "self_id": 10001,
                     "group_id": 123456, "user_id": 654321,
@@ -433,9 +466,8 @@ def run_qq_bot():
                 assert "784.42" in text and "798.30" in text, text
                 assert "涨破 784.51" in text and "跌破 779.99" in text, text
                 assert "涨破 800.01" in text and "跌破 794.99" in text, text
-                print("✅ 32 群聊查询：@ 提问者并回复双产品价格与阈值")
+                print("✅ 28 群聊查询：@ 提问者并回复双产品价格与阈值")
 
-                # 私聊指令
                 _, replies = trigger({
                     "post_type": "message", "message_type": "private", "self_id": 10001,
                     "user_id": 654321, "raw_message": "#查询金价",
@@ -443,34 +475,30 @@ def run_qq_bot():
                 path, body = replies[0]
                 assert path.endswith("/send_private_msg"), path
                 assert body["user_id"] == 654321 and isinstance(body["message"], str), body
-                print("✅ 33 私聊查询：直接回复纯文本")
+                print("✅ 29 私聊查询：直接回复纯文本")
 
-                # 非指令文本
                 _, replies = trigger({
                     "post_type": "message", "message_type": "group", "self_id": 10001,
                     "group_id": 123456, "user_id": 654321, "raw_message": "今天金价咋样",
                 }, expect=0)
                 assert replies == [], f"非指令不应回复: {replies}"
-                print("✅ 34 非指令消息不响应")
+                print("✅ 30 非指令消息不响应")
 
-                # 机器人自身消息（防自问自答）
                 _, replies = trigger({
                     "post_type": "message", "message_type": "group", "self_id": 10001,
                     "group_id": 123456, "user_id": 10001, "raw_message": "#查询金价",
                 }, expect=0)
                 assert replies == [], f"自身消息不应回复: {replies}"
-                print("✅ 35 机器人自身消息不响应")
+                print("✅ 31 机器人自身消息不响应")
 
-                # 冷却期内重复查询只回一次
                 trigger({"post_type": "message", "message_type": "private",
                          "self_id": 10001, "user_id": 777, "raw_message": "#查询金价"})
                 _, replies = trigger({"post_type": "message", "message_type": "private",
                                       "self_id": 10001, "user_id": 777,
                                       "raw_message": "#查询金价"}, expect=0)
                 assert replies == [], f"冷却期内不应重复回复: {replies}"
-                print("✅ 36 冷却期内重复查询只回一次")
+                print("✅ 32 冷却期内重复查询只回一次")
 
-                # 非当日 state：不得展示过期阈值
                 with open(state_path, "w", encoding="utf-8") as fp:
                     json.dump({"date": "2026-01-01", "products": {}}, fp)
                 _, replies = trigger({
@@ -478,19 +506,16 @@ def run_qq_bot():
                     "self_id": 10001, "user_id": 888, "raw_message": "#查询金价",
                 })
                 assert "尚未建立基准" in replies[0][1]["message"], replies[0][1]
-                print("✅ 37 非当日 state 不展示过期阈值")
+                print("✅ 33 非当日 state 不展示过期阈值")
 
-            # 取数失败：如实提示，不编造价格
             with mock.patch.object(qq_bot.collector, "fetch_all", return_value=None):
                 _, replies = trigger({
                     "post_type": "message", "message_type": "private",
                     "self_id": 10001, "user_id": 999, "raw_message": "#查询金价",
                 })
                 assert "取数失败" in replies[0][1]["message"], replies[0][1]
-                print("✅ 38 取数失败时如实提示")
+                print("✅ 34 取数失败时如实提示")
 
-            # NapCat 实际使用 chunked 传输（无 Content-Length），早期只认
-            # Content-Length 会把所有上报判成空请求并回 400，导致指令永不触发
             with mock.patch.object(qq_bot.collector, "fetch_all", return_value=quote):
                 payload = json.dumps({
                     "post_type": "message", "message_type": "private", "self_id": 10001,
@@ -516,7 +541,7 @@ def run_qq_bot():
                     _time.sleep(0.05)
                 assert len(received) - before == 1, "chunked 上报应被正常处理"
                 assert received[-1][0].endswith("/send_private_msg"), received[-1][0]
-                print("✅ 39 chunked 上报（无 Content-Length）可正常接收")
+                print("✅ 35 chunked 上报（无 Content-Length）可正常接收")
         finally:
             bot.stop()
             napcat.shutdown()
@@ -544,9 +569,9 @@ def run_engine():
             {"key": "jicunjin", "name": "积存金", "type": "ccb_jicunjin"},
             {"key": "yicunjin", "name": "易存金", "type": "ccb_yicunjin"},
         ]},
-        "alert": {"cooldown_seconds": 300, "price_tolerance": 0.01,
-                  "buy_below": None, "sell_above": None},
-        "schedule": dict(SCHED, trading_interval_seconds=15),
+        "alert": {"cooldown_seconds": 600, "jump_alert_diff": 1.0,
+                  "price_tolerance": 0.01, "buy_below": None, "sell_above": None},
+        "schedule": dict(SCHED, trading_interval_seconds=60),
         "notify": {"qq": {"enabled": False}},
     }
 
@@ -559,18 +584,16 @@ def run_engine():
             on_state=lambda r: events.append(("state", r)),
         )
 
-        # 未启动时 stop 应安全
         engine.stop()
         assert not engine.is_running, "未启动时不应处于运行态"
 
-        # 下次唤醒：监控时段内按间隔，其余等到下一个开盘
-        assert engine.next_interval(datetime(2026, 12, 24, 10, 0)) == 15
+        assert engine.next_interval(datetime(2026, 12, 24, 10, 0)) == 60
         assert engine.next_interval(datetime(2026, 12, 24, 3, 0)) == 6 * 3600 + 10 * 60
         assert engine.next_interval(datetime(2026, 12, 25, 16, 0)) == 65 * 3600 + 10 * 60, \
             "圣诞暂停应等到 12-28 09:10"
         assert engine.next_interval(datetime(2027, 1, 9, 10, 0)) == 47 * 3600 + 10 * 60, \
             "周六应等到周一 09:10"
-        print("✅ 26 引擎下次唤醒时刻")
+        print("✅ 36 引擎下次唤醒时刻（开市 60s 一次，休市等到开盘）")
 
         with mock.patch.object(monitor.collector, "fetch_all", return_value=fake), \
              mock.patch.object(monitor.notifier, "notify_startup", return_value=True), \
@@ -588,11 +611,11 @@ def run_engine():
         assert any(e[0] == "data" for e in events), "应收到数据回调"
         assert not engine.is_running, "stop 后不应处于运行态"
         assert os.path.exists(state_path), "应写入状态文件"
-    print("✅ 27 引擎启停、回调与状态持久化")
+    print("✅ 37 引擎启停、回调与状态持久化")
 
 
 def run_version():
-    """版本号唯一来源校验：代码读取 config，文档标记与 config 一致。"""
+    """版本号唯一来源校验：代码读取 config。"""
     import json as _json
     import os as _os
     import tempfile
@@ -606,17 +629,13 @@ def run_version():
 
     app_name, version = monitor.app_info(cfg)
     assert app_name and version, "config 应配置 app.name 与 app.version"
-
-    # 缺失 app 段时回退到兜底值，不应抛异常
     assert monitor.app_info({}) == (monitor.DEFAULT_APP_NAME, monitor.DEFAULT_VERSION)
 
-    # 引擎应从 config 读取版本号
     with tempfile.TemporaryDirectory() as tmp:
         engine = monitor.MonitorEngine(cfg, _os.path.join(tmp, "state.json"))
         assert engine.version == version, "引擎版本号应取自 config"
         assert engine.app_name == app_name
 
-    # 启动通知应包含该版本号
     assert version in notifier.build_startup_message(None, cfg, version)
 
 
@@ -635,7 +654,6 @@ def run_icon():
         path = _os.path.join(d, name)
         assert _os.path.isfile(path) and _os.path.getsize(path) > 0, f"图标缺失或为空：{name}"
 
-    # ICO 目录结构：档位应为 16~256px 共 9 档，表项与数据偏移均须合法
     with open(_os.path.join(d, appicon.ICO_NAME), "rb") as fp:
         blob = fp.read()
     reserved, kind, count = struct.unpack("<HHH", blob[:6])
@@ -650,28 +668,25 @@ def run_icon():
         offsets.append(offset)
     assert tuple(sizes) == appicon.EXPECTED_ICO_SIZES, f"ICO 档位不符：{sizes}"
     assert len(set(offsets)) == count, "ICO 各档数据偏移重复"
-    print("✅ 28 图标资源齐备且 ICO 含 9 档尺寸")
+    print("✅ 38 图标资源齐备且 ICO 含 9 档尺寸")
 
-    # 打包模式：存在 sys._MEIPASS 时应指向解包目录
     with mock.patch.object(_sys, "_MEIPASS", _os.path.join("fake", "meipass"), create=True):
         assert appicon.assets_dir() == _os.path.join("fake", "meipass", appicon.ASSET_DIR), \
             "打包模式下图标目录应取 sys._MEIPASS"
 
-    # Windows 能否实际解析该 ICO（手工封装的容器需经系统 LoadImage 验证）
     if _os.name == "nt":
         import ctypes
         handle = ctypes.windll.user32.LoadImageW(
-            None, _os.path.join(d, appicon.ICO_NAME), 1, 0, 0, 0x0010)  # IMAGE_ICON, LR_LOADFROMFILE
+            None, _os.path.join(d, appicon.ICO_NAME), 1, 0, 0, 0x0010)
         assert handle, "Windows LoadImage 无法加载该 ICO"
         ctypes.windll.user32.DestroyIcon(handle)
-        print("✅ 29 Windows 可正常加载该 ICO")
+        print("✅ 39 Windows 可正常加载该 ICO")
 
-    # 真实加载（无图形环境时跳过，不影响其余用例）
     import tkinter as tk
     try:
         root = tk.Tk()
     except tk.TclError as exc:
-        print(f"⏭️  30 跳过 Tk 加载校验（无图形环境：{exc}）")
+        print(f"⏭️  40 跳过 Tk 加载校验（无图形环境：{exc}）")
         return
     root.withdraw()
     try:
@@ -680,11 +695,12 @@ def run_icon():
         assert appicon._keep_alive, "PhotoImage 引用未保留，可能被 GC 回收"
     finally:
         root.destroy()
-    print(f"✅ 30 Tk 实际加载生效（{applied}）")
+    print(f"✅ 40 Tk 实际加载生效（{applied}）")
 
 
 def run_gui_defaults():
-    """界面默认状态：监控默认关闭（不启引擎、不发通知）、日志区自动换行。"""
+    """界面默认状态：监控默认关闭、双产品占位、参数保存可落盘。"""
+    import json
     import os as _os
     import tempfile
     import tkinter as tk
@@ -694,7 +710,7 @@ def run_gui_defaults():
     try:
         root = tk.Tk()
     except tk.TclError as exc:
-        print(f"⏭️  31 跳过界面默认状态校验（无图形环境：{exc}）")
+        print(f"⏭️  41 跳过界面默认状态校验（无图形环境：{exc}）")
         return
     root.withdraw()
     try:
@@ -708,16 +724,20 @@ def run_gui_defaults():
                     {"key": "yicunjin", "name": "易存金", "unit": "元/克",
                      "buy_label": "买入价", "sell_label": "回购价"},
                 ]},
+                "alert": {"cooldown_seconds": 600, "jump_alert_diff": 1.0,
+                          "price_tolerance": 0.01},
+                "schedule": {"trading_interval_seconds": 60},
             }
-            app = gui.MonitorApp(root, cfg)
+            config_path = _os.path.join(tmp, "config.json")
+            app = gui.MonitorApp(root, cfg, config_path=config_path)
             assert app.toggle_var.get() is False, "界面启动时监控开关应为关闭"
             assert not app.engine.is_running, "界面启动时不应运行监控引擎"
             assert app.status_label.cget("text") == "● 已暂停", "启动时徽标应为「已暂停」"
+            assert app.settings_button.cget("text") == "参数设置"
+            assert len(gui.PARAM_SPECS) == 4
             assert str(app.log_text.cget("wrap")) == "word", "日志区应自动换行"
             assert int(app.log_text.tag_cget("INFO", "lmargin2")) > 0, "日志续行应缩进"
             assert app.log_text.master.winfo_class() == "Frame", "日志文本框应位于容器 Frame 内"
-            # 必须嵌在根窗口之下若干层：漏传 master 会让它直接挂到根窗口，挤坏整个布局
-            # （缩放的窗口不参与真实布局计算，故用结构层级而非像素宽度来判定）
             depth, node = 0, app.log_text.master
             while node is not app.root and depth < 20:
                 node, depth = node.master, depth + 1
@@ -726,9 +746,18 @@ def run_gui_defaults():
                         "yicunjin_buy", "yicunjin_sell", "yicunjin_high", "yicunjin_low"):
                 assert app.metric_labels[key].cget("text") == "--", f"{key} 未启动时应为占位符"
             assert "cross" not in app.quality_labels, "已移除交叉校验展示"
+
+            # 参数保存落盘：写临时配置并读回校验
+            app.config["schedule"]["trading_interval_seconds"] = 120
+            app.config["alert"]["cooldown_seconds"] = 900
+            gui.write_config(config_path, app.config)
+            with open(config_path, encoding="utf-8") as fp:
+                saved = json.load(fp)
+            assert saved["schedule"]["trading_interval_seconds"] == 120
+            assert saved["alert"]["cooldown_seconds"] == 900
     finally:
         root.destroy()
-    print("✅ 31 界面默认暂停且双产品占位正常")
+    print("✅ 41 界面默认暂停、双产品占位与参数落盘")
 
 
 if __name__ == "__main__":

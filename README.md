@@ -2,16 +2,16 @@
 
 自动盯着建设银行黄金报价（积存金、易存金），一旦达到设定目标，就通过通信软件（QQ）给你发提醒。
 
-版本 `v2.1.0` ｜ 运行环境 Python 3.13 ｜ 依赖 `requests`、`chinesecalendar`（可选，用于识别法定节假日）
+版本 `v2.2.0` ｜ 运行环境 Python 3.13 ｜ 依赖 `requests`
 
 ---
 
 ## 它能做什么
 
 - **自动查建行金价**：读取建行官网公开报价——积存金的实时主动积存价 / 赎回价，易存金的买入价 / 回购价，单位均为 元/克，不用开浏览器。
-- **破新高 / 新低就提醒**：积存金、易存金各自独立判定，价格刷新当日最高或最低时通过 QQ 推送。同一产品同一方向 5 分钟内只提醒一次，不刷屏。
-- **按建行时间开休市**：按建行个人黄金积存交易时间判定（周一 09:10 至周六 02:30，每日 02:30-09:10 休市；节假日按建行公告暂停，如圣诞、元旦等）；休市时暂停取数、等待下一次开盘。
-- **两种用法**：命令行 或 桌面窗口。窗口右上角有「监控开关」，默认暂停，手动开启。
+- **开市 1 分钟查一次，休市不查**：按建行个人黄金积存交易时间运行（周一 09:10 至周六 02:30，每日 02:30-09:10 休市；节假日按建行公告暂停），非开市时段完全暂停取数。
+- **破新高 / 新低就提醒，10 分钟最多一次**：同一产品 10 分钟内最多推送一次；期间小幅突破先记录、到时间后补报；若相对上次报告价涨/跌超过 1 元/克则不受冷却限制立即推送。
+- **两种用法**：命令行 或 桌面窗口。窗口右上角有「监控开关」（默认暂停，手动开启）；「参数设置」可直接改监测频率、告警冷却、急报差价与价格容差，保存即写入 `config.json`。
 - **不漏状态**：开关状态与各产品当日高低基准存在 `state.json`，程序重启也不会重复提醒。
 
 ---
@@ -22,7 +22,7 @@
 2. 安装两个依赖：
 
    ```bash
-   .venv/Scripts/python.exe -m pip install requests chinesecalendar
+   .venv/Scripts/python.exe -m pip install requests
    ```
 
 3. 复制配置模板并修改`config.json` （access_token看第4步，别忘了填上你想通知的QQ号及群号）：
@@ -133,16 +133,18 @@ NapCat 通过它把「谁在哪个群说了什么」实时推给本程序，`#�
 
 | 想改什么 | 改这里 |
 |---|---|
+| 监测频率 / 告警冷却等 | 图形界面右上角「参数设置」，或改 `schedule.trading_interval_seconds`、`alert.cooldown_seconds` |
 | 监控哪些产品 | `sources.products`（默认积存金 + 易存金） |
 | 接收提醒的 QQ 群 | `notify.qq.targets.groups` |
 | 协议端地址 / 密钥 | `notify.qq.api_base`、`notify.qq.access_token`（须与 NapCat 里一致） |
-| 提醒冷却时间 | `alert.cooldown_seconds`（默认 300 秒，按产品各自冷却） |
+| 提醒冷却时间 | `alert.cooldown_seconds`（默认 600 秒 = 10 分钟，按产品整体冷却） |
+| 急报差价阈值 | `alert.jump_alert_diff`（默认 1.0 元，超过即绕过冷却立即提醒） |
 | 自定义买卖价位 | `alert.buy_below`、`alert.sell_above`（可填统一数值，或按产品 key 分别配置） |
 | 在 QQ 里查询金价用的指令 | `query.commands` |
 | 查询服务监听端口 | `query.listen_port`（须与 NapCat 的「HTTP 上报」URL 一致） |
 | 同一人重复查询的最小间隔 | `query.reply_cooldown_seconds`（默认 10 秒，设 `0` 关闭） |
 | 开市时间 / 节假日暂停时段 | `schedule.open_time`、`schedule.close_time`、`schedule.paused_windows` |
-| 轮询频率 | `schedule.trading_interval_seconds` |
+| 轮询频率 | `schedule.trading_interval_seconds`（默认 60 秒） |
 
 其余字段含义见 [DEV_NOTES.md](docs/DEV_NOTES.md)。
 

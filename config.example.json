@@ -1,7 +1,7 @@
 {
   "app": {
     "name": "DataMonitor",
-    "version": "v2.1.0"
+    "version": "v2.2.0"
   },
   "sources": {
     "products": [
@@ -26,13 +26,14 @@
   },
   "alert": {
     "mode": "high_low",
-    "cooldown_seconds": 300,
+    "cooldown_seconds": 600,
+    "jump_alert_diff": 1.0,
     "price_tolerance": 0.01,
     "buy_below": null,
     "sell_above": null
   },
   "schedule": {
-    "trading_interval_seconds": 15,
+    "trading_interval_seconds": 60,
     "open_time": "09:10",
     "close_time": "02:30",
     "_time_note": "建行个人黄金积存交易时间：周一 09:10 至周六 02:30，每日 02:30-09:10 休市",
@@ -51,7 +52,6 @@
       ["2027-12-24 15:30", "2027-12-27 09:10"]
     ],
     "_paused_windows_note": "建行公告的节假日暂停时段（北京时间，起点含、终点不含）。来源：建行《关于个人黄金积存业务2025年圣诞节及2026年节假日期间交易安排的公告》《关于个人黄金积存业务2027年节假日期间交易安排的公告》；建行发布新公告后需在此同步维护",
-    "use_cn_calendar": true,
     "holidays": []
   },
   "notify": {

@@ -2,7 +2,7 @@
 金价监控图形界面（Tkinter）。
 
 布局：
-    顶部 —— 应用名 / 版本 / 状态徽标 / 监控开关
+    顶部 —— 应用名 / 版本 / 状态徽标 / 监控开关 / 参数设置
     左侧 —— 每个产品一组指标卡（买入价、卖出价、监控最高、监控最低）+ 数据质量卡
     右侧 —— 运行日志（按级别着色，自动换行并续行缩进，自动滚动）
     底部 —— 今日交易日 / 市场状态 / 轮询状态 / QQ 通道状态
@@ -26,6 +26,7 @@
 """
 
 import ctypes
+import json
 import logging
 import os
 import queue
@@ -33,6 +34,7 @@ import time
 import tkinter as tk
 import tkinter.font as tkfont
 from datetime import datetime
+from tkinter import messagebox
 
 import appicon
 import notifier
@@ -48,6 +50,23 @@ from monitor import (
 )
 
 CONFIG_PATH = os.path.join(base_dir(), "config.json")
+
+# 可在界面中调整的参数：(配置段, 键, 标签, 类型, 最小值, 最大值)
+PARAM_SPECS = [
+    ("schedule", "trading_interval_seconds", "监测频率（秒）", int, 5, 86400),
+    ("alert", "cooldown_seconds", "告警冷却（秒）", int, 0, 86400),
+    ("alert", "jump_alert_diff", "急报差价阈值（元）", float, 0.0, 1000.0),
+    ("alert", "price_tolerance", "价格容差（元）", float, 0.0, 100.0),
+]
+
+
+def write_config(path, config):
+    """原子写入 config.json（先写临时文件再替换）。"""
+    tmp = f"{path}.tmp"
+    with open(tmp, "w", encoding="utf-8") as fp:
+        json.dump(config, fp, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
+
 
 # 语义色：涨红跌绿（国内习惯）
 COLOR_RED = "#c0392b"
@@ -103,9 +122,11 @@ class QueueLogHandler(logging.Handler):
 class MonitorApp:
     """界面主控：负责布局、开关交互与队列刷新。"""
 
-    def __init__(self, root, config):
+    def __init__(self, root, config, config_path=CONFIG_PATH):
         self.root = root
         self.config = config
+        self.config_path = config_path
+        self._settings_win = None
         self.q = queue.Queue()
         self.app_name, self.version = app_info(config)
 
@@ -181,6 +202,10 @@ class MonitorApp:
         self.status_label = tk.Label(top, text="● 已暂停", fg=COLOR_MUTED,
                                      font=self.ui_font(SIZE_BODY, bold=True))
         self.status_label.pack(side="right", padx=(0, 16))
+        self.settings_button = tk.Button(top, text="参数设置", command=self._open_settings,
+                                         fg=COLOR_TEXT, font=self.ui_font(SIZE_BODY),
+                                         relief="flat", bg=COLOR_CARD_BG, padx=10)
+        self.settings_button.pack(side="right", padx=(0, 12))
 
         tk.Frame(self.root, height=1, bg=COLOR_HAIRLINE).pack(fill="x")
 
@@ -289,6 +314,79 @@ class MonitorApp:
             self.query_server.stop()
         finally:
             self.root.destroy()
+
+    def _open_settings(self):
+        """打开参数设置对话框：可调整监测频率、告警冷却、急报差价与价格容差。"""
+        if self._settings_win is not None and self._settings_win.winfo_exists():
+            self._settings_win.lift()
+            return
+        win = tk.Toplevel(self.root)
+        win.title("参数设置")
+        win.transient(self.root)
+        win.resizable(False, False)
+        body = tk.Frame(win)
+        body.pack(padx=16, pady=12)
+
+        defaults = {
+            "trading_interval_seconds": 60, "cooldown_seconds": 600,
+            "jump_alert_diff": 1.0, "price_tolerance": 0.01,
+        }
+        entries = {}
+        for row, (section, key, label, _cast, _lo, _hi) in enumerate(PARAM_SPECS):
+            tk.Label(body, text=label, fg=COLOR_TEXT, font=self.ui_font(SIZE_BODY),
+                     anchor="w").grid(row=row, column=0, sticky="w", pady=4, padx=(0, 12))
+            current = (self.config.get(section) or {}).get(key, defaults.get(key, ""))
+            entry = tk.Entry(body, font=self.mono_font(SIZE_BODY), width=12)
+            entry.insert(0, str(current))
+            entry.grid(row=row, column=1, sticky="e", pady=4)
+            entries[key] = entry
+
+        tk.Label(body, text="保存后写入 config.json，下一轮取数起生效",
+                 fg=COLOR_SUBTEXT, font=self.ui_font(SIZE_SMALL)).grid(
+            row=len(PARAM_SPECS), column=0, columnspan=2, sticky="w", pady=(8, 8))
+        buttons = tk.Frame(body)
+        buttons.grid(row=len(PARAM_SPECS) + 1, column=0, columnspan=2, sticky="e")
+        tk.Button(buttons, text="取消", font=self.ui_font(SIZE_BODY),
+                  command=win.destroy).pack(side="right")
+        tk.Button(buttons, text="保存", font=self.ui_font(SIZE_BODY),
+                  command=lambda: self._save_settings(win, entries)).pack(
+            side="right", padx=(0, 8))
+
+        win.protocol("WM_DELETE_WINDOW", win.destroy)
+        self._settings_win = win
+
+    def _save_settings(self, win, entries):
+        """校验并保存设置；写入失败时恢复内存中的旧值。"""
+        updates = []
+        for section, key, label, cast, lo, hi in PARAM_SPECS:
+            raw = entries[key].get().strip()
+            try:
+                value = cast(raw)
+            except ValueError:
+                messagebox.showerror("参数无效", f"{label} 需要填写数字", parent=win)
+                entries[key].focus_set()
+                return
+            if not lo <= value <= hi:
+                messagebox.showerror("参数无效", f"{label} 需在 {lo} ~ {hi} 之间", parent=win)
+                entries[key].focus_set()
+                return
+            updates.append((section, key, label, value))
+
+        old = [(section, key, (self.config.get(section) or {}).get(key)) for section, key, _, _ in updates]
+        for section, key, _label, value in updates:
+            self.config.setdefault(section, {})[key] = value
+        try:
+            write_config(self.config_path, self.config)
+        except OSError as exc:
+            for section, key, old_value in old:
+                self.config.setdefault(section, {})[key] = old_value
+            messagebox.showerror("保存失败", f"写入配置失败：{exc}", parent=win)
+            return
+
+        summary = "，".join(f"{label} {value}" for _, _, label, value in updates)
+        self._append_log("INFO", f"参数已保存：{summary}（下一轮取数起生效）")
+        win.destroy()
+        self._settings_win = None
 
     def _query_status(self):
         """查询服务状态文案，供底部状态栏展示。"""
