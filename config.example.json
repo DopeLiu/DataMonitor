@@ -1,36 +1,28 @@
 {
   "app": {
     "name": "DataMonitor",
-    "version": "v2.0.4"
+    "version": "v2.1.0"
   },
   "sources": {
-    "primary": {
-      "type": "sina",
-      "code": "gds_AUTD",
-      "name": "黄金延期(Au(T+D))",
-      "unit": "元/克"
-    },
-    "reference": {
-      "type": "fx_implied",
-      "gold_code": "hf_XAU",
-      "fx_code": "USDCNY",
-      "note": "伦敦金(美元/盎司)÷31.1035×美元人民币汇率，推算的国内理论价，仅用于合理性校验"
-    },
-    "fallback": {
-      "type": "cngold",
-      "enabled": false,
-      "url": "https://quote.cngold.org/gjs/gjhj_xhhj.html?key=au",
-      "xpath": {
-        "现货黄金 买价": "/html/body/div[3]/div[2]/div[2]/div[1]/div[1]/ul/li[1]/em",
-        "现货黄金 卖价": "/html/body/div[3]/div[2]/div[2]/div[1]/div[1]/ul/li[2]/em",
-        "现货黄金 今日最高": "/html/body/div[3]/div[2]/div[2]/div[1]/div[1]/ul/li[5]/em",
-        "现货黄金 今日最低": "/html/body/div[3]/div[2]/div[2]/div[1]/div[1]/ul/li[6]/em"
+    "products": [
+      {
+        "key": "jicunjin",
+        "name": "积存金",
+        "type": "ccb_jicunjin",
+        "unit": "元/克",
+        "buy_label": "主动积存价",
+        "sell_label": "赎回价"
+      },
+      {
+        "key": "yicunjin",
+        "name": "易存金",
+        "type": "ccb_yicunjin",
+        "unit": "元/克",
+        "buy_label": "买入价",
+        "sell_label": "回购价"
       }
-    }
-  },
-  "cross_check": {
-    "enabled": true,
-    "tolerance_pct": 2.5
+    ],
+    "_note": "均取自建设银行官网公开报价：积存金为实时主动积存价/赎回价；易存金为XML报价（报价时间取响应 Last-Modified）"
   },
   "alert": {
     "mode": "high_low",
@@ -41,9 +33,24 @@
   },
   "schedule": {
     "trading_interval_seconds": 15,
-    "day_sessions": [["09:00", "11:30"], ["13:30", "15:30"]],
-    "_night_session_note": "夜盘行情存在，但本工具只监控日盘；此项仅供交易日历与状态展示",
-    "night_session": ["20:00", "02:30"],
+    "open_time": "09:10",
+    "close_time": "02:30",
+    "_time_note": "建行个人黄金积存交易时间：周一 09:10 至周六 02:30，每日 02:30-09:10 休市",
+    "paused_windows": [
+      ["2026-12-25 15:30", "2026-12-28 09:10"],
+      ["2026-12-31 15:30", "2027-01-04 09:10"],
+      ["2027-02-05 00:00", "2027-02-15 09:10"],
+      ["2027-03-26 02:30", "2027-03-26 09:10"],
+      ["2027-03-26 15:30", "2027-03-29 09:10"],
+      ["2027-04-03 00:00", "2027-04-06 09:10"],
+      ["2027-05-01 00:00", "2027-05-06 09:10"],
+      ["2027-06-09 00:00", "2027-06-10 09:10"],
+      ["2027-09-15 00:00", "2027-09-16 09:10"],
+      ["2027-10-01 00:00", "2027-10-08 09:10"],
+      ["2027-12-24 02:30", "2027-12-24 09:10"],
+      ["2027-12-24 15:30", "2027-12-27 09:10"]
+    ],
+    "_paused_windows_note": "建行公告的节假日暂停时段（北京时间，起点含、终点不含）。来源：建行《关于个人黄金积存业务2025年圣诞节及2026年节假日期间交易安排的公告》《关于个人黄金积存业务2027年节假日期间交易安排的公告》；建行发布新公告后需在此同步维护",
     "use_cn_calendar": true,
     "holidays": []
   },

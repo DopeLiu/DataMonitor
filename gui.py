@@ -3,7 +3,7 @@
 
 布局：
     顶部 —— 应用名 / 版本 / 状态徽标 / 监控开关
-    左侧 —— 关键指标卡（最新价、涨跌幅、监控最高、监控最低）+ 数据质量卡
+    左侧 —— 每个产品一组指标卡（买入价、卖出价、监控最高、监控最低）+ 数据质量卡
     右侧 —— 运行日志（按级别着色，自动换行并续行缩进，自动滚动）
     底部 —— 今日交易日 / 市场状态 / 轮询状态 / QQ 通道状态
 
@@ -196,31 +196,41 @@ class MonitorApp:
         right = tk.Frame(body)
         right.grid(row=0, column=1, sticky="nsew", padx=(10, 0))
 
-        # 指标卡（2×2）
-        for i in range(2):
-            left.columnconfigure(i, weight=1, uniform="metric")
+        # 指标卡：每个产品一组（买入价 / 卖出价 / 监控最高 / 监控最低）
         self.metric_labels = {}
-        metrics = [
-            ("price", "最新价（元/克）"), ("change_pct", "涨跌幅"),
-            ("high", "监控最高"), ("low", "监控最低"),
-        ]
-        for index, (key, caption) in enumerate(metrics):
-            card = tk.Frame(left, bg=COLOR_CARD_BG)
-            card.grid(row=index // 2, column=index % 2, sticky="nsew", padx=4, pady=4)
-            tk.Label(card, text=caption, bg=COLOR_CARD_BG, fg=COLOR_SUBTEXT,
-                     font=self.ui_font(SIZE_SMALL)).pack(anchor="w", padx=12, pady=(10, 0))
-            value = tk.Label(card, text="--", bg=COLOR_CARD_BG, fg=COLOR_TEXT,
-                             font=self.mono_font(SIZE_METRIC, bold=True))
-            value.pack(anchor="w", padx=12, pady=(0, 10))
-            self.metric_labels[key] = value
+        products = (self.config.get("sources") or {}).get("products") or []
+        for index, product in enumerate(products):
+            key = product.get("key") or str(index)
+            name = product.get("name") or key
+            unit = product.get("unit", "元/克")
+            card = tk.LabelFrame(left, text=f" {name}（{unit}） ", fg=COLOR_SUBTEXT,
+                                 font=self.ui_font(SIZE_SMALL))
+            card.grid(row=index, column=0, columnspan=2, sticky="nsew", padx=4, pady=4)
+            for col in range(4):
+                card.columnconfigure(col, weight=1, uniform=f"metric{index}")
+            cells = [
+                ("buy", product.get("buy_label", "买入价")),
+                ("sell", product.get("sell_label", "卖出价")),
+                ("high", "监控最高"), ("low", "监控最低"),
+            ]
+            for col, (suffix, caption) in enumerate(cells):
+                cell = tk.Frame(card, bg=COLOR_CARD_BG)
+                cell.grid(row=0, column=col, sticky="nsew", padx=2, pady=2)
+                tk.Label(cell, text=caption, bg=COLOR_CARD_BG, fg=COLOR_SUBTEXT,
+                         font=self.ui_font(SIZE_SMALL)).pack(anchor="w", padx=10, pady=(8, 0))
+                value = tk.Label(cell, text="--", bg=COLOR_CARD_BG, fg=COLOR_TEXT,
+                                 font=self.mono_font(SIZE_METRIC, bold=True))
+                value.pack(anchor="w", padx=10, pady=(0, 8))
+                self.metric_labels[f"{key}_{suffix}"] = value
 
         # 数据质量
         self.quality_labels = {}
         quality = tk.LabelFrame(left, text=" 数据质量 ", fg=COLOR_SUBTEXT,
                                 font=self.ui_font(SIZE_SMALL))
-        quality.grid(row=2, column=0, columnspan=2, sticky="ew", padx=4, pady=(12, 4))
-        for key, caption in [("source", "数据源"), ("cross", "交叉校验"),
-                             ("updated", "最近更新"), ("next", "下次轮询")]:
+        quality.grid(row=len(products), column=0, columnspan=2, sticky="ew",
+                     padx=4, pady=(12, 4))
+        for key, caption in [("source", "数据源"), ("updated", "最近更新"),
+                             ("next", "下次轮询")]:
             row = tk.Frame(quality)
             row.pack(fill="x", padx=10, pady=4)
             tk.Label(row, text=caption, fg=COLOR_SUBTEXT, font=self.ui_font(SIZE_SMALL),
@@ -295,29 +305,21 @@ class MonitorApp:
             self.status_label.config(text="● 已暂停", fg=COLOR_MUTED)
 
     def _on_data(self, data):
-        self.metric_labels["price"].config(text=f"{data['price']:.2f}", fg=COLOR_TEXT)
+        for quote in data.get("products", []):
+            key = quote.get("key")
+            if f"{key}_buy" not in self.metric_labels:
+                continue
+            self.metric_labels[f"{key}_buy"].config(
+                text=f"{quote['buy_price']:.2f}", fg=COLOR_TEXT)
+            self.metric_labels[f"{key}_sell"].config(
+                text=f"{quote['sell_price']:.2f}", fg=COLOR_TEXT)
+            # 展示本工具实际监控到的极值，不用数据源的 high/low
+            self.metric_labels[f"{key}_high"].config(
+                text=f"{quote.get('range_high', quote['price']):.2f}")
+            self.metric_labels[f"{key}_low"].config(
+                text=f"{quote.get('range_low', quote['price']):.2f}")
 
-        pct = data.get("change_pct", 0.0)
-        if pct > 0:       # 国内习惯：涨为红
-            color = COLOR_RED
-        elif pct < 0:     # 跌为绿
-            color = COLOR_GREEN
-        else:
-            color = COLOR_TEXT
-        self.metric_labels["change_pct"].config(text=f"{pct:+.2f}%", fg=color)
-
-        # 展示本工具实际监控到的极值，不用数据源的 high/low（该字段可能失真）
-        self.metric_labels["high"].config(text=f"{data.get('range_high', data['price']):.2f}")
-        self.metric_labels["low"].config(text=f"{data.get('range_low', data['price']):.2f}")
-
-        self.quality_labels["source"].config(text=data.get("source", "--"))
-        if data.get("cross_ok") is False:
-            self.quality_labels["cross"].config(text="不一致", fg=COLOR_RED)
-        elif data.get("reference_price") is not None:
-            self.quality_labels["cross"].config(
-                text=f"一致（推算 {data['reference_price']}）", fg=COLOR_GREEN)
-        else:
-            self.quality_labels["cross"].config(text="未执行", fg=COLOR_MUTED)
+        self.quality_labels["source"].config(text="建设银行官网")
         self.quality_labels["updated"].config(text=time.strftime("%H:%M:%S"))
 
     def _append_log(self, level, text):

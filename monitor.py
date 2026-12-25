@@ -7,7 +7,7 @@
         .next_interval(now=None)   距下一次唤醒的秒数（非监控时段为距开盘）
         .current_interval / .next_poll_at   供界面显示倒计时
 
-监控只在日盘进行：非监控时段不取数、不判定、不推送，直接睡到下一个开盘时刻。
+监控只在建行积存金开市时段进行：非监控时段不取数、不判定、不推送，直接睡到下一个开盘时刻。
 
 线程模型：start() 在后端线程运行循环，GUI 需把 on_data/on_state 回调
 仅用于向线程安全队列投递消息，不得直接操作控件。
@@ -188,12 +188,14 @@ class MonitorEngine:
                 log.info("告警: %s 价格=%.2f", alert["label"], alert["price"])
             notifier.notify(price_alerts, data, self.config)
         if not alerts:
-            flag = "" if data.get("cross_ok", True) else " [数据源不一致]"
-            log.info(
-                "最新=%.2f 监控高=%.2f 监控低=%.2f 无告警%s",
-                data["price"], data.get("range_high", data["price"]),
-                data.get("range_low", data["price"]), flag,
-            )
+            for quote in data.get("products", []):
+                log.info(
+                    "%s %s=%.2f %s=%.2f 监控高=%.2f 监控低=%.2f 无告警",
+                    quote["name"], quote["buy_label"], quote["buy_price"],
+                    quote["sell_label"], quote["sell_price"],
+                    quote.get("range_high", quote["price"]),
+                    quote.get("range_low", quote["price"]),
+                )
 
         if self.on_data:
             self.on_data(data)

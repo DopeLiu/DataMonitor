@@ -155,28 +155,47 @@ def _render(title, fields, style):
     return "\n".join(lines)
 
 
-def _cross_text(data):
-    if data.get("cross_ok") is False:
-        return f"⚠不一致(推算 {data.get('reference_price')}，偏差 {data.get('deviation_pct')}%)"
-    if data.get("reference_price") is not None:
-        return f"一致(推算 {data['reference_price']})"
-    return "未执行"
+def _range_text(quote):
+    high = quote.get("range_high")
+    low = quote.get("range_low")
+    if high is None or low is None:
+        return ""
+    return f"（监控高/低 {high:.2f} / {low:.2f}）"
+
+
+def _quote_line(quote):
+    """单产品一行行情：买入价、卖出价与当日监控高低。"""
+    unit = quote.get("unit", "元/克")
+    return (
+        f"{quote['buy_label']} {quote['buy_price']:.2f} ｜ "
+        f"{quote['sell_label']} {quote['sell_price']:.2f} {unit}"
+        f"{_range_text(quote)}"
+    )
+
+
+def _quote_time_text(quote):
+    """行情时间；取数时间与源时间分开标注，避免把本地时间当成银行报价时间。"""
+    date = quote.get("date") or ""
+    clock = quote.get("time") or ""
+    stamp = " ".join(x for x in (date, clock) if x).strip()
+    if not stamp:
+        return datetime.now().strftime("%Y.%m.%d %H:%M:%S")
+    if quote.get("time_is_fetch") and clock:
+        stamp = f"{stamp}（本地取数时间，源报价无时间戳）"
+    if date and date != datetime.now().strftime("%Y-%m-%d"):
+        stamp = f"{stamp}（非当日，当前休市）"
+    return stamp
 
 
 def _alert_fields(alerts, data):
-    unit = data.get("unit", "元/克")
-    # 高/低用本工具实际监控到的值，不展示数据源的 high/low（该字段可能失真）
-    range_high = data.get("range_high", data["price"])
-    range_low = data.get("range_low", data["price"])
-    return [
+    fields = [
         ("时间", datetime.now().strftime("%Y.%m.%d %H:%M:%S")),
         ("触发", "、".join(a["label"] for a in alerts)),
-        ("最新价", f"{data['price']:.2f} {unit}"),
-        ("今开/昨收", f"{data['open']:.2f} / {data['prev_close']:.2f}"),
-        ("监控高/低", f"{range_high:.2f} / {range_low:.2f}"),
-        ("涨跌幅", f"{data['change_pct']:+.2f}%"),
-        ("数据源", f"{data['source']} ｜ 校验：{_cross_text(data)}"),
     ]
+    for quote in data.get("products", []):
+        fields.append((quote["name"], _quote_line(quote)))
+    fields.append(("数据源", "建设银行官网（积存金实时报价、易存金报价）"))
+    return fields
 
 
 def build_message(alerts, data, style="text"):
@@ -186,45 +205,29 @@ def build_message(alerts, data, style="text"):
 
 def build_opening_message(data, style="text"):
     """组装开盘播报消息，与「创新高/新低」告警完全分开。"""
-    unit = data.get("unit", "元/克")
-    fields = [
-        ("时间", datetime.now().strftime("%Y.%m.%d %H:%M:%S")),
-        ("最新价", f"{data['price']:.2f} {unit}"),
-        ("昨收", f"{data['prev_close']:.2f} {unit}"),
-        ("涨跌幅", f"{data['change_pct']:+.2f}%"),
-        ("数据源", f"{data['source']} ｜ 校验：{_cross_text(data)}"),
-    ]
+    fields = [("时间", datetime.now().strftime("%Y.%m.%d %H:%M:%S"))]
+    for quote in data.get("products", []):
+        fields.append((quote["name"], _quote_line(quote)))
+    fields.append(("数据源", "建设银行官网（积存金实时报价、易存金报价）"))
     return _render("今日开盘", fields, style)
 
 
-def _quote_time_text(data):
-    """行情时间；非当日数据额外标注，避免休市时的收盘价被当成实时价。"""
-    stamp = " ".join(x for x in (data.get("date"), data.get("time")) if x).strip()
-    if not stamp:
-        return datetime.now().strftime("%Y.%m.%d %H:%M:%S")
-    today = datetime.now().strftime("%Y-%m-%d")
-    if data.get("date") and data["date"] != today:
-        return f"{stamp}（上一交易日，当前休市）"
-    return stamp
-
-
-def _threshold_fields(state, config):
-    """触发阈值行。
-
-    只展示今日基准：日切未发生时旧极值会在下一轮重置，展示出来会误导。
-    """
-    today = datetime.now().strftime("%Y-%m-%d")
+def _threshold_fields(state, config, quote):
+    """单产品的触发阈值行；只展示本交易日基准，避免过期数字误导。"""
+    schedule = config.get("schedule", {})
+    today = trading_calendar.trading_date(datetime.now(), schedule).isoformat()
     recorded = (state or {}).get("date")
+    name = quote.get("name") or quote.get("key")
     if recorded != today:
         hint = f"（记录停留在 {recorded}）" if recorded else ""
-        return [("触发阈值", f"今日尚未建立基准{hint}")]
+        return [("触发阈值", f"{name} 本交易日尚未建立基准{hint}")]
 
-    limits = trigger.thresholds(state, config)
+    limits = trigger.thresholds(state, config, quote.get("key"))
     if not limits:
-        return [("触发阈值", "今日尚未建立基准")]
+        return [("触发阈值", f"{name} 本交易日尚未建立基准")]
     return [
-        ("监控高/低", f"{limits['seen_high']:.2f} / {limits['seen_low']:.2f}"),
-        ("触发阈值", f"涨破 {limits['high']:.2f} 提醒 ｜ 跌破 {limits['low']:.2f} 提醒"),
+        ("触发阈值",
+         f"{name} 涨破 {limits['high']:.2f} 提醒 ｜ 跌破 {limits['low']:.2f} 提醒"),
     ]
 
 
@@ -245,29 +248,24 @@ def build_query_message(data, state, config, running=None, style="text"):
     if not data:
         return _render("金价查询", [("结果", "取数失败，请稍后重试")], style)
 
-    unit = data.get("unit", "元/克")
     alert_cfg = config.get("alert", {})
     cooldown = alert_cfg.get("cooldown_seconds", 300)
 
-    fields = [
-        ("最新价", f"{data['price']:.2f} {unit}（{data['change_pct']:+.2f}%）"),
-        ("行情时间", _quote_time_text(data)),
-        ("今开/昨收", f"{data['open']:.2f} / {data['prev_close']:.2f}"),
-    ]
-    fields.extend(_threshold_fields(state, config))
-    fields.append(("告警冷却", f"同一方向 {cooldown} 秒内只提醒一次"))
+    fields = []
+    for quote in data.get("products", []):
+        fields.append((f"{quote['name']}最新", _quote_line(quote)))
+        fields.append((f"{quote['name']}报价时间", _quote_time_text(quote)))
+    for quote in data.get("products", []):
+        fields.extend(_threshold_fields(state, config, quote))
+
+    fields.append(("告警冷却", f"同一产品同一方向 {cooldown} 秒内只提醒一次"))
 
     buy_below = alert_cfg.get("buy_below")
     sell_above = alert_cfg.get("sell_above")
     if buy_below or sell_above:
-        prices = []
-        if buy_below:
-            prices.append(f"买入 {buy_below:.2f}")
-        if sell_above:
-            prices.append(f"卖出 {sell_above:.2f}")
-        fields.append(("自定义价位", " / ".join(prices)))
+        fields.append(("自定义价位", f"买入 {buy_below} ｜ 卖出 {sell_above}"))
 
-    fields.append(("数据源", f"{data['source']}｜校验：{_cross_text(data)}"))
+    fields.append(("数据源", "建设银行官网（积存金实时报价、易存金报价）"))
     fields.append(("状态", _status_text(config, running)))
     return _render("金价查询", fields, style)
 
@@ -275,37 +273,35 @@ def build_query_message(data, state, config, running=None, style="text"):
 def _startup_fields(data, config, version, pid):
     schedule = config.get("schedule", {})
     alert_cfg = config.get("alert", {})
-    primary = config["sources"]["primary"]
-    unit = primary.get("unit", "元/克")
-    day_sessions = " / ".join(f"{s}-{e}" for s, e in schedule.get("day_sessions", []))
-    sessions = f"{day_sessions}（夜盘不监控）"
+    products = (config.get("sources") or {}).get("products") or []
+    names = "、".join(p.get("name", p.get("key", "")) for p in products) or "未配置"
+    open_time = schedule.get("open_time", "09:10")
+    close_time = schedule.get("close_time", "02:30")
     today = datetime.now().date()
 
     fields = [
         ("启动时间", datetime.now().strftime("%Y.%m.%d %H:%M:%S")),
         ("程序版本", f"DataMonitor {version} ｜ Python {platform.python_version()} ｜ PID {pid}"),
-        ("监控标的", f"{primary.get('name', primary.get('code'))} {unit}"),
+        ("监控标的", f"建设银行 {names}"),
         ("轮询频率",
          f"开市 {schedule.get('trading_interval_seconds')}s ｜ "
          f"非交易时段暂停检测 ｜ "
          f"告警冷却 {alert_cfg.get('cooldown_seconds')}s"),
-        ("交易时段", sessions),
+        ("交易时段",
+         f"周一 {open_time} 至周六 {close_time}（每日 {close_time}-{open_time} 休市；"
+         f"节假日按建行公告暂停）"),
         ("今日交易日", trading_calendar.day_status_text(today, schedule)),
     ]
 
     if data:
-        fields.append((
-            "当前金价",
-            f"{data['price']:.2f} {unit}（涨跌 {data['change_pct']:+.2f}%）",
-        ))
-        fields.append(("数据源", f"{data['source']} ｜ 校验：{_cross_text(data)}"))
+        for quote in data.get("products", []):
+            fields.append((quote["name"], _quote_line(quote)))
     elif trading_calendar.is_monitor_window(datetime.now(), schedule):
         fields.append(("当前金价", "⚠ 本次启动取数失败，稍后重试"))
-        fields.append(("数据源", f"新浪财经({primary.get('code')}) ｜ 校验：未执行"))
     else:
         fields.append(("当前金价", "非监控时段（休市），开盘后开始检测"))
-        fields.append(("数据源", f"新浪财经({primary.get('code')}) ｜ 校验：未执行"))
 
+    fields.append(("数据源", "建设银行官网（积存金实时报价、易存金报价）"))
     fields.append(("通知渠道", channel_status(config)))
     return fields
 
@@ -384,12 +380,21 @@ if __name__ == "__main__":
     with open(os.path.join(base, "config.json"), "r", encoding="utf-8") as fp:
         cfg = json.load(fp)
     demo_data = {
-        "price": 906.80, "open": 906.80, "prev_close": 905.90,
-        "high": 908.20, "low": 896.33, "change_pct": 0.10,
-        "unit": "元/克", "source": "新浪财经(gds_AUTD)(自测)",
-        "cross_ok": True, "reference_price": 892.30, "deviation_pct": 1.63,
+        "ts": "2026-12-25 10:50:00",
+        "products": [
+            {"key": "jicunjin", "name": "积存金", "unit": "元/克",
+             "buy_label": "主动积存价", "sell_label": "赎回价",
+             "buy_price": 784.42, "sell_price": 778.42, "price": 784.42,
+             "range_high": 785.00, "range_low": 780.00,
+             "date": "2026-12-25", "time": "10:49:46", "time_is_fetch": False},
+            {"key": "yicunjin", "name": "易存金", "unit": "元/克",
+             "buy_label": "买入价", "sell_label": "回购价",
+             "buy_price": 798.30, "sell_price": 778.80, "price": 798.30,
+             "range_high": 798.80, "range_low": 798.00,
+             "date": "2026-12-25", "time": "10:50:00", "time_is_fetch": True},
+        ],
     }
-    demo_alerts = [{"type": "high", "label": "创当日新高(自测)", "price": 906.80}]
+    demo_alerts = [{"type": "high", "label": "积存金 创当日新高", "price": 784.42}]
     print("渠道状态:", channel_status(cfg))
     print("--- 消息预览 ---")
     print(build_message(demo_alerts, demo_data, "text"))
