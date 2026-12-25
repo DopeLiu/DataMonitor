@@ -18,7 +18,7 @@ DataMonitor/
 ├─ trading_calendar.py   # 交易时段：建行积存金常规时段 + 节假日暂停窗口
 ├─ notifier.py           # 通知：QQ（OneBot v11）推送与消息模板
 ├─ qq_bot.py             # QQ 指令服务：接收 NapCat 上报，回复「#查询金价」
-├─ test.py               # 单元测试（41 组）
+├─ test.py               # 单元测试（42 组）
 ├─ config.json           # 全部配置（应用信息/数据源/告警/调度/通知）
 ├─ state.json            # 运行时生成的触发状态
 ├─ monitor.log           # 运行时生成的轮转日志
@@ -77,6 +77,7 @@ NapCat --HTTP POST（127.0.0.1:3001）--> qq_bot.QueryServer
 | `products[].type` | 取数器类型：`ccb_jicunjin`（积存金实时报价）、`ccb_yicunjin`（易存金 XML 报价） |
 | `products[].unit` | 计价单位，固定 `元/克` |
 | `products[].buy_label` / `sell_label` | 买入侧 / 卖出侧字段的中文名（如 主动积存价 / 赎回价、买入价 / 回购价） |
+| `products[].alert` | 是否参与新高/新低告警，默认 `true`；`false` 表示只取数展示（模板中易存金为 `false`） |
 
 ### `alert` — 告警
 | 字段 | 默认 | 说明 |
@@ -139,17 +140,18 @@ NapCat --HTTP POST（127.0.0.1:3001）--> qq_bot.QueryServer
 **2. 取数（`collector.py`）**
 - 积存金：先请求 `TXCODE=100119` 建立会话，再请求 `TXCODE=NGJS01`；正文为 JSON（Content-Type 是 text/html），
   取 `Cst_Buy_Prc`（主动积存价）、`Cst_Sell_Prc`（赎回价）与 `Tms`（源报价时间）。
-- 易存金：`http://gold.ccb.com/cn/home/news/gjsycj01.xml`，取 `PM_PD_ID=291000001`（标准建行金）行，
-  `Br_Sell_Prc`（买入价）、`Br_Bybk_Prc`（回购价）。XML 不含报价时间，用响应 `Last-Modified`
-  作为源更新时间（转北京时间）；无该头时回退本地取数时间并标注。
-  必须用 `gold.ccb.com`：实测 `www.ccb.com` 与 `company1` / `m1` / `www1` 会切换到 2026-07-28 的旧缓存
-  （报价 898.7）。Python 3.13 的 OpenSSL 拒绝旧式 TLS 重协商，故走 HTTP（公开报价，无敏感信息）。
+- 易存金：`http://www.ccb.com/cn/home/news/gjsycj01.xml` 与
+  `http://gold.ccb.com/cn/home/news/gjsycj01.xml` 各取一次，取 `PM_PD_ID=291000001`（标准建行金）行，
+  `Br_Sell_Prc`（买入价）、`Br_Bybk_Prc`（回购价）。实测两个域名会轮流返回 2026-07-28 的旧缓存
+  （报价 898.7），因此按响应 `Last-Modified` 选最新的一份；XML 不含报价时间，用该头转北京时间标注，
+  无该头时回退本地取数时间。Python 3.13 的 OpenSSL 拒绝旧式 TLS 重协商，故走 HTTP（公开报价，无敏感信息）。
 - 单个产品取数失败只跳过该产品；全部失败返回 `None`。
 
 **3. 触发逻辑（`trigger.py`）**
 
 以**每轮取到的最新价按产品各自累计当日高/低**作为判定依据，不采信数据源的 `high` / `low` 字段。
 
+- 仅 `alert_enabled=True` 的产品参与极值突破判定；`alert: false` 的产品只记录极值用于展示，不产生告警（查询回复显示「仅展示行情，不触发告警」）。
 - 每轮极值相对「上次已报告极值」超过 `price_tolerance` 即视为突破。
 - **10 分钟节流**：同一产品整体 `cooldown_seconds`（默认 600 秒）内最多推送一次；冷却期内的小幅突破只记录 `seen_high` / `seen_low`、不更新 `reported_*`，待冷却结束后补报。
 - **1 元急报例外**：若本次突破相对 `reported_*` 的差价超过 `jump_alert_diff`（默认 1.0 元），即使处于冷却期也立即推送。
@@ -186,7 +188,7 @@ NapCat 以「HTTP 上报」把消息事件 POST 到本模块起的本地服务�
 | 区域 | 内容 |
 |---|---|
 | **顶部状态栏** | 应用名与版本 · 状态徽标（绿点「监控中」/ 灰点「已暂停」）· 监控开关 · 「参数设置」按钮 |
-| **左侧指标区** | 每个产品一组指标卡（按 `sources.products`）：买入价、卖出价、监控最高、监控最低；下方「数据质量」卡：数据源、最近更新、下次唤醒倒计时 |
+| **左侧指标区** | 每个产品一组指标卡（按 `sources.products`）：买入价、卖出价、监控最高、监控最低；`alert: false` 的产品标题带「仅展示」后缀（默认易存金）；下方「数据质量」卡：数据源、最近更新、下次唤醒倒计时 |
 | **右侧日志区** | 运行日志，按级别着色（INFO 常规 / WARNING 琥珀 / ERROR 红），自动换行（续行缩进），自动滚动，最多保留 500 行 |
 | **底部状态栏** | 今日交易日 · 市场状态 · 轮询状态 · QQ 通道状态 · 查询服务状态 |
 
@@ -293,6 +295,6 @@ python tools/make_appicon.py [源图路径]
 # 运行监控（图形界面；启动后监控默认暂停，需手动打开右上角开关）
 .venv/Scripts/python.exe gui.py
 
-# 运行测试（41 组）
+# 运行测试（42 组）
 .venv/Scripts/python.exe test.py
 ```

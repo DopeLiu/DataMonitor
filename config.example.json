@@ -1,7 +1,7 @@
 {
   "app": {
     "name": "DataMonitor",
-    "version": "v2.2.0"
+    "version": "v2.3.0"
   },
   "sources": {
     "products": [
@@ -11,7 +11,8 @@
         "type": "ccb_jicunjin",
         "unit": "元/克",
         "buy_label": "主动积存价",
-        "sell_label": "赎回价"
+        "sell_label": "赎回价",
+        "alert": true
       },
       {
         "key": "yicunjin",
@@ -19,10 +20,11 @@
         "type": "ccb_yicunjin",
         "unit": "元/克",
         "buy_label": "买入价",
-        "sell_label": "回购价"
+        "sell_label": "回购价",
+        "alert": false
       }
     ],
-    "_note": "均取自建设银行官网公开报价：积存金为实时主动积存价/赎回价；易存金为XML报价（报价时间取响应 Last-Modified）"
+    "_note": "均取自建设银行官网公开报价：积存金为实时主动积存价/赎回价；易存金为XML报价（报价时间取响应 Last-Modified）。products[].alert 控制是否参与新高/新低告警，false 表示仅取数展示"
   },
   "alert": {
     "mode": "high_low",

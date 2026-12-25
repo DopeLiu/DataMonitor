@@ -218,6 +218,8 @@ def _threshold_fields(state, config, quote):
     today = trading_calendar.trading_date(datetime.now(), schedule).isoformat()
     recorded = (state or {}).get("date")
     name = quote.get("name") or quote.get("key")
+    if not quote.get("alert_enabled", True):
+        return [("触发阈值", f"{name} 仅展示行情，不触发告警")]
     if recorded != today:
         hint = f"（记录停留在 {recorded}）" if recorded else ""
         return [("触发阈值", f"{name} 本交易日尚未建立基准{hint}")]

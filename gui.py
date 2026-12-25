@@ -228,7 +228,8 @@ class MonitorApp:
             key = product.get("key") or str(index)
             name = product.get("name") or key
             unit = product.get("unit", "元/克")
-            card = tk.LabelFrame(left, text=f" {name}（{unit}） ", fg=COLOR_SUBTEXT,
+            suffix = "" if product.get("alert", True) else "，仅展示"
+            card = tk.LabelFrame(left, text=f" {name}（{unit}{suffix}） ", fg=COLOR_SUBTEXT,
                                  font=self.ui_font(SIZE_SMALL))
             card.grid(row=index, column=0, columnspan=2, sticky="nsew", padx=4, pady=4)
             for col in range(4):

@@ -6,15 +6,16 @@
     先访问 TXCODE=100119 建立会话，再取 TXCODE=NGJS01，
     返回 JSON：Cst_Buy_Prc=主动积存价、Cst_Sell_Prc=赎回价、Tms=报价时间。
 - 易存金（标准建行金）报价：
-    http://gold.ccb.com/cn/home/news/gjsycj01.xml
-    取 PM_PD_ID=291000001 行：Br_Sell_Prc=买入价、Br_Bybk_Prc=回购价。
+    依次尝试 http://www.ccb.com 与 http://gold.ccb.com 下的
+    /cn/home/news/gjsycj01.xml，取 PM_PD_ID=291000001 行：
+    Br_Sell_Prc=买入价、Br_Bybk_Prc=回购价。
     XML 本身不含报价时间，使用响应的 Last-Modified（源文件更新时间，转北京时间）。
 
 要点：
 - 积存金接口返回 Content-Type 是 text/html，但正文是 JSON；
   且必须先拿到会话 Cookie，否则会被重定向到网上银行登录页。
-- 易存金必须用 gold.ccb.com 域名：实测 www.ccb.com 及其他镜像会切换到数周前的缓存
-  （Last-Modified 停留在 2026-07-28，报价 898.7 元/克）；gold.ccb.com 才是实时源。
+- 易存金的两个域名会轮流返回陈旧缓存（实测某一时刻一个是最新、另一个是
+  2026-07-28 的旧文件），因此两个都请求，按 Last-Modified 选最新的一份。
 - Python 3.13 的 OpenSSL 默认拒绝这些域名的旧式 TLS 重协商，
   故易存金走 HTTP（公开报价，不含账号或敏感信息）。
 """
@@ -42,7 +43,10 @@ CCB_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
     "Referer": "https://company1.ccb.com/chn/home/gold_new/gjssy/index.shtml",
 }
-CCB_YICUNJIN_URL = "http://gold.ccb.com/cn/home/news/gjsycj01.xml"
+CCB_YICUNJIN_URLS = [
+    "http://www.ccb.com/cn/home/news/gjsycj01.xml",
+    "http://gold.ccb.com/cn/home/news/gjsycj01.xml",
+]
 YICUNJIN_PD_ID = "291000001"  # 易存金标的：标准建行金
 
 
@@ -81,33 +85,28 @@ def fetch_ccb_jicunjin(timeout=10):
     }
 
 
-def fetch_ccb_yicunjin(timeout=10):
-    """取建行易存金（标准建行金）买入价 / 回购价。"""
-    resp = requests.get(
-        CCB_YICUNJIN_URL,
-        headers={"User-Agent": CCB_HEADERS["User-Agent"]},
-        timeout=timeout,
-    )
-    resp.raise_for_status()
+def _parse_yicunjin_response(resp):
+    """解析一份易存金 XML，返回 (更新时间戳, 报价 dict)。"""
     root = ET.fromstring(resp.content)
     for node in root.findall("ReferencePriceSettlement"):
         if (node.findtext("PM_PD_ID") or "").strip() != YICUNJIN_PD_ID:
             continue
-        # XML 无报价时间：优先用响应 Last-Modified（源文件更新时间，转北京时间）
         stamp = resp.headers.get("Last-Modified")
+        updated_ts = 0.0
         if stamp:
             try:
                 updated = parsedate_to_datetime(stamp).astimezone(
                     timezone(timedelta(hours=8)))
-                date, clock, is_fetch = (
-                    updated.strftime("%Y-%m-%d"), updated.strftime("%H:%M:%S"), False)
+                date, clock, is_fetch, updated_ts = (
+                    updated.strftime("%Y-%m-%d"), updated.strftime("%H:%M:%S"),
+                    False, updated.timestamp())
             except (TypeError, ValueError):
                 stamp = None
         if not stamp:
             now = datetime.now()
             date, clock, is_fetch = (
                 now.strftime("%Y-%m-%d"), now.strftime("%H:%M:%S"), True)
-        return {
+        return updated_ts, {
             "buy_price": _price(node.findtext("Br_Sell_Prc"), "易存金买入价"),
             "sell_price": _price(node.findtext("Br_Bybk_Prc"), "易存金回购价"),
             "date": date,
@@ -115,6 +114,28 @@ def fetch_ccb_yicunjin(timeout=10):
             "time_is_fetch": is_fetch,
         }
     raise ValueError(f"易存金 XML 中未找到产品 {YICUNJIN_PD_ID}")
+
+
+def fetch_ccb_yicunjin(timeout=10):
+    """取建行易存金（标准建行金）买入价 / 回购价。
+
+    两个域名会轮流返回旧缓存，因此都请求一遍，按 Last-Modified 选最新的一份。
+    """
+    candidates = []
+    last_err = None
+    for url in CCB_YICUNJIN_URLS:
+        try:
+            resp = requests.get(
+                url, headers={"User-Agent": CCB_HEADERS["User-Agent"]}, timeout=timeout)
+            resp.raise_for_status()
+            candidates.append(_parse_yicunjin_response(resp))
+        except Exception as exc:  # noqa: BLE001
+            last_err = exc
+            log.warning("易存金报价获取失败(%s): %s", url, exc)
+    if not candidates:
+        raise ValueError(f"易存金所有报价地址均失败：{last_err}")
+    _, quote = max(candidates, key=lambda item: item[0])
+    return quote
 
 
 _FETCHERS = {
@@ -127,8 +148,8 @@ def fetch_all(config, retries=1):
     """逐个产品取数，返回统一结构；全部失败返回 None。
 
     返回：{"ts": 本地取数时间, "products": [quote, ...]}
-    quote 字段：key/name/unit/buy_label/sell_label/buy_price/sell_price/price(=买入价)/
-                date/time/time_is_fetch/source
+    quote 字段：key/name/unit/buy_label/sell_label/alert_enabled/
+                buy_price/sell_price/price(=买入价)/date/time/time_is_fetch/source
     单个产品失败只跳过该产品，不影响其余产品。
     """
     products = (config.get("sources") or {}).get("products") or []
@@ -159,6 +180,7 @@ def fetch_all(config, retries=1):
             "unit": cfg.get("unit", "元/克"),
             "buy_label": cfg.get("buy_label", "买入价"),
             "sell_label": cfg.get("sell_label", "卖出价"),
+            "alert_enabled": bool(cfg.get("alert", True)),
             "source": f"建设银行({name})",
         })
         quote["price"] = quote["buy_price"]

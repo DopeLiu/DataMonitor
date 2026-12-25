@@ -149,6 +149,24 @@ def run():
     assert st["products"]["jicunjin"]["seen_high"] == 784.42, st
     print("✅ 8 双产品独立判定")
 
+    # 8b. 仅展示产品（alert_enabled=False）突破不告警，但极值仍回写供界面展示
+    st8b = {}
+    d = make_data(
+        make_quote("jicunjin", 784.42, "积存金"),
+        make_quote("yicunjin", 798.30, "易存金", alert_enabled=False),
+    )
+    trigger.evaluate(d, st8b, CFG, now=t0)
+    d = make_data(
+        make_quote("jicunjin", 784.42, "积存金"),
+        make_quote("yicunjin", 805.00, "易存金", alert_enabled=False),
+    )
+    a = trigger.evaluate(d, st8b, CFG, now=t0 + timedelta(seconds=60))
+    qy = d["products"][1]
+    assert a == [], f"仅展示产品不应触发告警: {a}"
+    assert qy["range_high"] == 805.00 and qy["range_low"] == 798.30, qy
+    assert st8b["products"]["yicunjin"]["reported_high"] == 798.30, st8b
+    print("✅ 8b 仅展示产品不触发告警（仍记录极值）")
+
     # 9. 无变化 -> 不告警
     a = trigger.evaluate(make_data(
         make_quote("jicunjin", 784.42, "积存金"),
@@ -401,7 +419,7 @@ def run_qq_bot():
         make_quote("jicunjin", 784.42, "积存金", "主动积存价", "赎回价",
                    date=today, time="14:19:05", time_is_fetch=False),
         make_quote("yicunjin", 798.30, "易存金", "买入价", "回购价",
-                   date=today, time="14:19:05", time_is_fetch=True),
+                   date=today, time="14:19:05", time_is_fetch=True, alert_enabled=False),
     )
     cfg = {
         "alert": {"cooldown_seconds": 600, "jump_alert_diff": 1.0,
@@ -465,7 +483,7 @@ def run_qq_bot():
                 text = body["message"][1]["data"]["text"]
                 assert "784.42" in text and "798.30" in text, text
                 assert "涨破 784.51" in text and "跌破 779.99" in text, text
-                assert "涨破 800.01" in text and "跌破 794.99" in text, text
+                assert "易存金 仅展示行情，不触发告警" in text, text
                 print("✅ 28 群聊查询：@ 提问者并回复双产品价格与阈值")
 
                 _, replies = trigger({
@@ -720,9 +738,9 @@ def run_gui_defaults():
                 "runtime": {"state_file": _os.path.join(tmp, "state.json")},
                 "sources": {"products": [
                     {"key": "jicunjin", "name": "积存金", "unit": "元/克",
-                     "buy_label": "主动积存价", "sell_label": "赎回价"},
+                     "buy_label": "主动积存价", "sell_label": "赎回价", "alert": True},
                     {"key": "yicunjin", "name": "易存金", "unit": "元/克",
-                     "buy_label": "买入价", "sell_label": "回购价"},
+                     "buy_label": "买入价", "sell_label": "回购价", "alert": False},
                 ]},
                 "alert": {"cooldown_seconds": 600, "jump_alert_diff": 1.0,
                           "price_tolerance": 0.01},
@@ -746,6 +764,21 @@ def run_gui_defaults():
                         "yicunjin_buy", "yicunjin_sell", "yicunjin_high", "yicunjin_low"):
                 assert app.metric_labels[key].cget("text") == "--", f"{key} 未启动时应为占位符"
             assert "cross" not in app.quality_labels, "已移除交叉校验展示"
+
+            # 易存金卡片标题应标注「仅展示」
+            titles = []
+
+            def walk(widget):
+                for child in widget.winfo_children():
+                    try:
+                        if "仅展示" in str(child.cget("text")):
+                            titles.append(str(child.cget("text")))
+                    except tk.TclError:
+                        pass
+                    walk(child)
+
+            walk(root)
+            assert len(titles) == 1 and "易存金" in titles[0], titles
 
             # 参数保存落盘：写临时配置并读回校验
             app.config["schedule"]["trading_interval_seconds"] = 120

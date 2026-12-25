@@ -162,6 +162,12 @@ def evaluate(data, state, config, now=None):
         if price < pstate["seen_low"]:
             pstate["seen_low"] = price
 
+        # 仅展示的产品（alert_enabled=False）只记录极值供界面展示，不参与触发判定
+        if not quote.get("alert_enabled", True):
+            quote["range_high"] = _round2(pstate["seen_high"])
+            quote["range_low"] = _round2(pstate["seen_low"])
+            continue
+
         high_gap = pstate["seen_high"] - pstate["reported_high"]
         low_gap = pstate["reported_low"] - pstate["seen_low"]
         high_break = high_gap > tolerance
