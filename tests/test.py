@@ -1,9 +1,15 @@
 """trigger / 交易日历 / QQ 通道 / 查询服务 / 引擎 / 界面 单元测试（不依赖网络）。"""
 
+import os
+import sys
 from datetime import date, datetime, timedelta
 
-import trading_calendar as tc
-import trigger
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _ROOT not in sys.path:      # 允许在任意工作目录下直接运行 tests/test.py
+    sys.path.insert(0, _ROOT)
+
+from core import trading_calendar as tc
+from core import trigger
 
 # ---- 建行交易时段配置（本地测试用简化版） ----
 SCHED = {
@@ -308,7 +314,7 @@ def run_alert_window():
     import tempfile
     from unittest import mock
 
-    import qq_bot
+    from core import qq_bot
 
     base = dict(SCHED)
     # 合法输入与规范化（含不补零的小时）
@@ -381,7 +387,7 @@ def run_qq_channel():
     import threading
     from http.server import BaseHTTPRequestHandler, HTTPServer
 
-    import notifier
+    from core import notifier
 
     received = []
 
@@ -468,7 +474,7 @@ def run_qq_bot():
     from http.server import BaseHTTPRequestHandler, HTTPServer
     from unittest import mock
 
-    import qq_bot
+    from core import qq_bot
 
     received = []
 
@@ -650,7 +656,7 @@ def run_engine():
     import time
     from unittest import mock
 
-    import monitor
+    from core import monitor
 
     fake = make_data(
         make_quote("jicunjin", 784.42, "积存金", "主动积存价", "赎回价"),
@@ -736,10 +742,10 @@ def run_version():
     import os as _os
     import tempfile
 
-    import monitor
-    import notifier
+    from core import monitor
+    from core import notifier
 
-    base = _os.path.dirname(_os.path.abspath(__file__))
+    base = _ROOT
     with open(_os.path.join(base, "config.json"), encoding="utf-8") as fp:
         cfg = _json.load(fp)
 
@@ -762,7 +768,7 @@ def run_icon():
     import sys as _sys
     from unittest import mock
 
-    import appicon
+    from core import appicon
 
     d = appicon.assets_dir()
     assert _os.path.isdir(d), f"图标目录不存在：{d}"

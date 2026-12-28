@@ -1,0 +1,13 @@
+# Python 字节码缓存
+__pycache__/
+*.py[cod]
+
+# 本地个人配置与运行时文件
+config.json
+state.json
+monitor.log
+*.tmp
+
+# IDE / 助手工作目录
+.idea/
+.workbuddy/

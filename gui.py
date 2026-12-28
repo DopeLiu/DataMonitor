@@ -36,11 +36,11 @@ import tkinter.font as tkfont
 from datetime import datetime
 from tkinter import messagebox
 
-import appicon
-import notifier
-import qq_bot
-import trading_calendar
-from monitor import (
+from core import appicon
+from core import notifier
+from core import qq_bot
+from core import trading_calendar
+from core.monitor import (
     LOGGER_NAME,
     MonitorEngine,
     app_info,

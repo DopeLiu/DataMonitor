@@ -33,10 +33,13 @@ EXPECTED_ICO_SIZES = (16, 20, 24, 32, 40, 48, 64, 128, 256)
 # PhotoImage 必须保留引用：一旦被垃圾回收，窗口图标会同步消失
 _keep_alive = []
 
+# 本模块位于 core/ 子目录，资源目录 assets/ 位于项目根目录（上一级）
+_PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
 
 def assets_dir():
     """图标目录；兼容 PyInstaller 单文件模式（资源解包到 sys._MEIPASS）。"""
-    base = getattr(sys, "_MEIPASS", None) or os.path.dirname(os.path.abspath(__file__))
+    base = getattr(sys, "_MEIPASS", None) or _PROJECT_ROOT
     return os.path.join(base, ASSET_DIR)
 
 

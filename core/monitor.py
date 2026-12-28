@@ -21,10 +21,10 @@ import time
 from datetime import datetime
 from logging.handlers import RotatingFileHandler
 
-import collector
-import notifier
-import trading_calendar
-import trigger
+from . import collector
+from . import notifier
+from . import trading_calendar
+from . import trigger
 
 LOGGER_NAME = "datamonitor"
 
@@ -228,4 +228,5 @@ def load_config(path):
 
 
 def base_dir():
-    return os.path.dirname(os.path.abspath(__file__))
+    """项目根目录（本模块位于 core/ 子目录，配置、资源与日志均在上一级）。"""
+    return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))

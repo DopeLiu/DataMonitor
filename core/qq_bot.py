@@ -18,9 +18,9 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-import collector
-import notifier
-import trigger
+from . import collector
+from . import notifier
+from . import trigger
 
 log = logging.getLogger("datamonitor")
 

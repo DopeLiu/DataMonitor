@@ -19,8 +19,8 @@ from datetime import datetime
 
 import requests
 
-import trading_calendar
-import trigger
+from . import trading_calendar
+from . import trigger
 
 log = logging.getLogger("datamonitor")
 
@@ -383,7 +383,7 @@ def notify_startup(data, config, version, pid=None):
 if __name__ == "__main__":
     # 用伪造数据自测推送链路（需先在 config.json 填好 QQ 通道）
     logging.basicConfig(level=logging.INFO, format="%(message)s")
-    base = os.path.dirname(os.path.abspath(__file__))
+    base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # core/ 的上一级为项目根目录
     with open(os.path.join(base, "config.json"), "r", encoding="utf-8") as fp:
         cfg = json.load(fp)
     demo_data = {

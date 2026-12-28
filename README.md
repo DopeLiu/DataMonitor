@@ -55,7 +55,7 @@
 **先测一下 QQ 能不能收到消息**
 
 ```bash
-.venv/Scripts/python.exe notifier.py
+.venv/Scripts/python.exe -m core.notifier
 ```
 
 ---

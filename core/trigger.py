@@ -20,7 +20,7 @@ import logging
 import os
 from datetime import datetime
 
-import trading_calendar
+from . import trading_calendar
 
 log = logging.getLogger("datamonitor")
 

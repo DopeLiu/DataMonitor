@@ -11,21 +11,23 @@
 DataMonitor/
 ├─ main.py               # 命令行入口：加载配置、启动引擎、等待退出
 ├─ gui.py                # 图形界面入口（Tkinter）
-├─ appicon.py            # 窗口图标：加载 assets/ 下的图标并应用到 Tk 窗口
-├─ monitor.py            # 监控引擎：可启停的取数—触发—推送循环 + 日志配置
-├─ collector.py          # 取数：建行积存金实时报价 + 易存金 XML 报价
-├─ trigger.py            # 触发判定与状态持久化（按产品分别维护高低基准）
-├─ trading_calendar.py   # 交易时段：建行积存金常规时段 + 节假日暂停窗口
-├─ notifier.py           # 通知：QQ（OneBot v11）推送与消息模板
-├─ qq_bot.py             # QQ 指令服务：接收 NapCat 上报，回复「#查询金价」
-├─ test.py               # 单元测试（42 组）
+├─ core/                 # 核心业务包（与界面无关，可单独复用）
+│  ├─ __init__.py
+│  ├─ appicon.py         # 窗口图标：加载 assets/ 下的图标并应用到 Tk 窗口
+│  ├─ monitor.py         # 监控引擎：可启停的取数—触发—推送循环 + 日志配置
+│  ├─ collector.py       # 取数：建行积存金实时报价 + 易存金 XML 报价
+│  ├─ trigger.py         # 触发判定与状态持久化（按产品分别维护高低基准）
+│  ├─ trading_calendar.py # 交易时段：常规时段 + 节假日暂停窗口 + 自定义告警时段
+│  ├─ notifier.py        # 通知：QQ（OneBot v11）推送与消息模板
+│  └─ qq_bot.py          # QQ 指令服务：接收 NapCat 上报，回复「#查询金价」
+├─ tests/
+│  └─ test.py            # 单元测试（46 项）；可任意目录下直接运行
 ├─ config.json           # 全部配置（应用信息/数据源/告警/调度/通知）
+├─ config.example.json   # 配置模板
 ├─ state.json            # 运行时生成的触发状态
 ├─ monitor.log           # 运行时生成的轮转日志
 ├─ assets/               # 窗口图标（appicon.ico / .png / .gif + 1024px 母版）
-├─ tools/                # 一次性工具（make_appicon.py 像素画转图标）
-├─ docs/                 # 文档（本文件、NapCat 部署教程）
-└─ backup/               # 历史遗留文件归档（Selenium 时代的产物）
+└─ docs/                 # 文档（本文件、NapCat 部署教程）
 ```
 
 ---
@@ -289,7 +291,7 @@ python tools/make_appicon.py [源图路径]
 .venv/Scripts/python.exe -m pip install requests
 
 # 自测推送链路
-.venv/Scripts/python.exe notifier.py
+.venv/Scripts/python.exe -m core.notifier
 
 # 运行监控（命令行）
 .venv/Scripts/python.exe main.py
@@ -297,6 +299,6 @@ python tools/make_appicon.py [源图路径]
 # 运行监控（图形界面；启动后监控默认暂停，需手动打开右上角开关）
 .venv/Scripts/python.exe gui.py
 
-# 运行测试（42 组）
-.venv/Scripts/python.exe test.py
+# 运行测试（46 项）
+.venv/Scripts/python.exe tests/test.py
 ```

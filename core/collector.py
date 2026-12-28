@@ -204,7 +204,7 @@ if __name__ == "__main__":
     import os
 
     logging.basicConfig(level=logging.INFO, format="%(message)s")
-    base = os.path.dirname(os.path.abspath(__file__))
+    base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # core/ 的上一级为项目根目录
     with open(os.path.join(base, "config.json"), "r", encoding="utf-8") as fp:
         cfg = json.load(fp)
     print(json.dumps(fetch_all(cfg), ensure_ascii=False, indent=2))
