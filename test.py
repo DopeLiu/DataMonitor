@@ -301,6 +301,80 @@ def run_calendar():
     print("\n🎉 全部交易日历测试通过")
 
 
+def run_alert_window():
+    """自定义告警时段：输入校验、跨零点判定、开市/节假日优先、下次窗口与查询解耦。"""
+    import json
+    import os
+    import tempfile
+    from unittest import mock
+
+    import qq_bot
+
+    base = dict(SCHED)
+    # 合法输入与规范化（含不补零的小时）
+    assert tc.parse_alert_window("09:10", "15:30", base) == ("09:10", "15:30")
+    assert tc.parse_alert_window("20:00", "02:30", base) == ("20:00", "02:30")
+    assert tc.parse_alert_window("21:00", "01:00", base) == ("21:00", "01:00")
+    assert tc.parse_alert_window("9:10", "15:30", base) == ("09:10", "15:30")
+    assert tc.parse_alert_window("00:00", "02:30", base) == ("00:00", "02:30")
+    assert tc.parse_alert_window("  ", "", base) is None, "两项留空应为全时段"
+
+    # 非法输入：必须拒绝并给出可读原因
+    bad = [("", "15:30"), ("09:10", ""), ("08:00", "15:30"), ("09:09", "15:30"),
+           ("09:10", "02:31"), ("02:30", "02:30"), ("22:00", "21:00"),
+           ("04:00", "05:00"), ("abc", "15:30"), ("09:10", "24:00")]
+    for start, end in bad:
+        try:
+            tc.parse_alert_window(start, end, base)
+            raise AssertionError(f"应拒绝非法时段：{start!r}~{end!r}")
+        except ValueError as exc:
+            assert str(exc), "拒绝时应说明原因"
+    print("✅ 23b 告警时段校验（合法规范化 / 非法拒绝并说明原因）")
+
+    sched = dict(base, alert_window=["20:00", "02:30"])
+    # 开市中但不在自定义时段：不监控
+    assert tc.is_market_open(datetime(2026, 12, 24, 14, 0), sched) is True
+    assert tc.is_monitor_window(datetime(2026, 12, 24, 14, 0), sched) is False
+    assert tc.window_status_text(datetime(2026, 12, 24, 14, 0), sched) == "非告警时段"
+    # 时段内且开市：监控（含跨零点的凌晨段）
+    assert tc.is_monitor_window(datetime(2026, 12, 24, 20, 0), sched) is True
+    assert tc.is_monitor_window(datetime(2026, 12, 25, 1, 0), sched) is True
+    assert tc.in_alert_window(datetime(2026, 12, 24, 2, 30), sched) is False, "结束时刻不含"
+    # 先看节假日：12-25 20:00 在自定义时段内，但处于圣诞暂停窗口 → 不监控
+    assert tc.in_alert_window(datetime(2026, 12, 25, 20, 0), sched) is True
+    assert tc.is_monitor_window(datetime(2026, 12, 25, 20, 0), sched) is False
+    # 先看开市：周日 01:00 在时段内但休市 → 不监控
+    assert tc.in_alert_window(datetime(2026, 12, 27, 1, 0), sched) is True
+    assert tc.is_monitor_window(datetime(2026, 12, 27, 1, 0), sched) is False
+    # 时段外睡到自定义时段起点，而不是 09:10
+    assert tc.seconds_to_next_open(datetime(2026, 12, 24, 10, 0), sched) == 10 * 3600
+    assert tc.seconds_to_next_open(datetime(2026, 12, 24, 21, 0), sched) == 1
+    # 文案：未配置 = 全时段
+    assert tc.alert_window_text(base) == "全时段（跟随开市）"
+    assert tc.alert_window_text(sched) == "20:00–02:30"
+    print("✅ 23c 自定义告警时段判定（跨零点、开市/节假日优先、下次窗口）")
+
+    # 非告警时段主动查询仍实时取数：查询链路不依赖监控窗口
+    query_cfg = {
+        "schedule": sched, "alert": CFG["alert"], "query": {"enabled": False},
+        "notify": {"qq": {"enabled": True, "api_base": "http://127.0.0.1:1",
+                          "timeout_seconds": 1, "targets": {"groups": [], "users": []}}},
+    }
+    with tempfile.TemporaryDirectory() as tmp:
+        state_path = os.path.join(tmp, "state.json")
+        with open(state_path, "w", encoding="utf-8") as fp:
+            json.dump({}, fp)
+        bot = qq_bot.QueryServer(query_cfg, state_path)
+        with mock.patch.object(qq_bot.collector, "fetch_all", return_value=make_data()) as fetch, \
+             mock.patch.object(qq_bot.notifier, "build_query_message", return_value="ok") as build, \
+             mock.patch.object(qq_bot.notifier, "push_qq_to", return_value=True) as push:
+            bot._reply(None, 1)
+        assert fetch.called, "主动查询必须实时取数，不受告警时段限制"
+        assert build.called and push.called
+        assert tc.is_monitor_window(datetime(2026, 12, 24, 14, 0), sched) is False
+    print("✅ 23d 非告警时段主动查询仍实时取数回复")
+
+
 def run_qq_channel():
     """用本地 mock 模拟 OneBot v11 协议端，验证 QQ 推送链路。"""
     import json
@@ -629,7 +703,31 @@ def run_engine():
         assert any(e[0] == "data" for e in events), "应收到数据回调"
         assert not engine.is_running, "stop 后不应处于运行态"
         assert os.path.exists(state_path), "应写入状态文件"
-    print("✅ 37 引擎启停、回调与状态持久化")
+
+        # wake()：非监控时段长睡中，配置变更（如改告警时段）后立即唤醒取数
+        events.clear()
+        wake_state = os.path.join(tmp, "state_wake.json")
+        wake_engine = monitor.MonitorEngine(cfg, wake_state,
+                                            on_data=lambda d: events.append(("data", d)))
+        with mock.patch.object(monitor.trading_calendar, "is_monitor_window", return_value=False), \
+             mock.patch.object(monitor.trading_calendar, "seconds_to_next_open", return_value=3600), \
+             mock.patch.object(monitor.collector, "fetch_all", return_value=fake), \
+             mock.patch.object(monitor.notifier, "notify_startup", return_value=True), \
+             mock.patch.object(monitor.notifier, "notify", return_value=True):
+            wake_engine.start()
+            deadline = time.time() + 3
+            while wake_engine.next_poll_at is None and time.time() < deadline:
+                time.sleep(0.05)
+            assert wake_engine.next_poll_at is not None, "非监控时段应进入等待"
+            assert not any(e[0] == "data" for e in events), "非监控时段不应取数"
+            with mock.patch.object(monitor.trading_calendar, "is_monitor_window", return_value=True):
+                wake_engine.wake()
+                deadline = time.time() + 5
+                while not any(e[0] == "data" for e in events) and time.time() < deadline:
+                    time.sleep(0.05)
+            wake_engine.stop()
+        assert any(e[0] == "data" for e in events), "wake 后应立即按新配置取数"
+    print("✅ 37 引擎启停、wake 唤醒、回调与状态持久化")
 
 
 def run_version():
@@ -793,12 +891,107 @@ def run_gui_defaults():
     print("✅ 41 界面默认暂停、双产品占位与参数落盘")
 
 
+def run_gui_alert_window():
+    """界面保存告警时段：非法输入弹窗并拒绝，合法写入配置，留空恢复全时段。"""
+    import json
+    import os as _os
+    import tempfile
+    import tkinter as tk
+    from unittest import mock
+
+    import gui
+
+    try:
+        root = tk.Tk()
+    except tk.TclError as exc:
+        print(f"⏭️  42 跳过告警时段界面校验（无图形环境：{exc}）")
+        return
+    root.withdraw()
+
+    class Entry:
+        def __init__(self, value=""):
+            self.value = value
+            self.focused = False
+
+        def get(self):
+            return self.value
+
+        def focus_set(self):
+            self.focused = True
+
+    class Win:
+        def __init__(self):
+            self.destroyed = False
+
+        def destroy(self):
+            self.destroyed = True
+
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = {
+                "app": {"name": "T", "version": "v9.9.9"},
+                "runtime": {"state_file": _os.path.join(tmp, "state.json")},
+                "sources": {"products": [
+                    {"key": "jicunjin", "name": "积存金", "unit": "元/克",
+                     "buy_label": "主动积存价", "sell_label": "赎回价", "alert": True},
+                ]},
+                "alert": {"cooldown_seconds": 600, "jump_alert_diff": 1.0,
+                          "price_tolerance": 0.01},
+                "schedule": {"trading_interval_seconds": 60, "open_time": "09:10",
+                             "close_time": "02:30", "paused_windows": [], "holidays": [],
+                             "alert_window": None},
+            }
+            config_path = _os.path.join(tmp, "config.json")
+            app = gui.MonitorApp(root, cfg, config_path=config_path)
+
+            def entries(start, end):
+                return {
+                    "trading_interval_seconds": Entry("60"),
+                    "cooldown_seconds": Entry("600"),
+                    "jump_alert_diff": Entry("1.0"),
+                    "price_tolerance": Entry("0.01"),
+                    "alert_start": Entry(start),
+                    "alert_end": Entry(end),
+                }
+
+            errors = []
+            with mock.patch.object(gui.messagebox, "showerror",
+                                   side_effect=lambda title, msg, **kw: errors.append((title, msg))):
+                win = Win()
+                app._save_settings(win, entries("08:00", "15:30"))
+            assert errors and "不在日常开市时间" in errors[0][1], errors
+            assert not win.destroyed, "非法时段不应关闭设置窗口"
+            assert not _os.path.exists(config_path), "非法时段不应写入配置"
+            assert app.config["schedule"]["alert_window"] is None, "非法时段不应改动内存配置"
+            assert app.quality_labels["window"].cget("text") == "全时段（跟随开市）"
+
+            win = Win()
+            app._save_settings(win, entries("20:00", "02:30"))
+            assert win.destroyed, "合法时段应保存并关闭窗口"
+            with open(config_path, encoding="utf-8") as fp:
+                saved = json.load(fp)
+            assert saved["schedule"]["alert_window"] == ["20:00", "02:30"], saved["schedule"]
+            assert app.quality_labels["window"].cget("text") == "20:00–02:30"
+
+            win = Win()
+            app._save_settings(win, entries("", ""))
+            with open(config_path, encoding="utf-8") as fp:
+                saved = json.load(fp)
+            assert saved["schedule"]["alert_window"] is None, "留空应恢复全时段"
+            assert app.quality_labels["window"].cget("text") == "全时段（跟随开市）"
+        print("✅ 42 界面告警时段：非法弹窗拒绝、合法落盘、留空恢复全时段")
+    finally:
+        root.destroy()
+
+
 if __name__ == "__main__":
     run()
     run_calendar()
+    run_alert_window()
     run_qq_channel()
     run_qq_bot()
     run_engine()
     run_version()
     run_icon()
     run_gui_defaults()
+    run_gui_alert_window()

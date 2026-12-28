@@ -3,11 +3,12 @@
 
 对外接口：
     MonitorEngine(config, state_path, on_data=None, on_state=None)
-        .start() / .stop() / .is_running
-        .next_interval(now=None)   距下一次唤醒的秒数（非监控时段为距开盘）
+        .start() / .stop() / .is_running / .wake()
+        .next_interval(now=None)   距下一次唤醒的秒数（非监控时段为距下个窗口开始）
         .current_interval / .next_poll_at   供界面显示倒计时
 
-监控只在建行积存金开市时段进行：非监控时段不取数、不判定、不推送，直接睡到下一个开盘时刻。
+监控只在监控窗口内进行（建行开市 且 处于自定义告警时段内）：非监控时段不取数、
+不判定、不推送，直接睡到下一个窗口开始。配置变更后可调用 wake() 立即重新判断。
 
 线程模型：start() 在后端线程运行循环，GUI 需把 on_data/on_state 回调
 仅用于向线程安全队列投递消息，不得直接操作控件。
@@ -84,6 +85,7 @@ class MonitorEngine:
 
         self._thread = None
         self._stop_event = threading.Event()
+        self._wake_event = threading.Event()
         self._state = trigger.load_state(state_path)
 
         self.current_interval = None
@@ -99,6 +101,7 @@ class MonitorEngine:
         if self.is_running:
             return
         self._stop_event.clear()
+        self._wake_event.clear()
         self._thread = threading.Thread(target=self._run, name="datamonitor", daemon=True)
         self._thread.start()
         if self.on_state:
@@ -109,6 +112,7 @@ class MonitorEngine:
         if self._thread is None:
             return
         self._stop_event.set()
+        self._wake_event.set()
         self._thread.join(timeout=timeout)
         self._thread = None
         self.current_interval = None
@@ -116,9 +120,24 @@ class MonitorEngine:
         if self.on_state:
             self.on_state(False)
 
+    def wake(self):
+        """叫醒等待中的监控循环，使其立即按最新配置重新判断（不重启线程）。"""
+        self._wake_event.set()
+
+    def _sleep(self, seconds):
+        """等待 seconds 秒；stop() 或 wake() 可提前唤醒。返回 True 表示应退出。
+
+        唤醒标记由 _run 每轮循环开头清除：若 wake() 发生在取数/判定期间，
+        标记会保留到本轮等待时立即生效，不会丢失。
+        """
+        if self._stop_event.is_set():
+            return True
+        self._wake_event.wait(timeout=max(seconds, 0))
+        return self._stop_event.is_set()
+
     # ------------------------------------------------------------------ #
     def next_interval(self, now=None):
-        """距下一次唤醒的秒数：监控时段内按配置间隔，其余等到下一个开盘。"""
+        """距下一次唤醒的秒数：监控窗口内按配置间隔，其余等到下一个监控窗口开始。"""
         schedule = self.config["schedule"]
         now = now or datetime.now()
         if trading_calendar.is_monitor_window(now, schedule):
@@ -130,16 +149,17 @@ class MonitorEngine:
         try:
             self._notify_startup()
             while not self._stop_event.is_set():
+                self._wake_event.clear()     # 本轮结束前到达的 wake() 会使随后的等待立即返回
                 now = datetime.now()
                 schedule = self.config["schedule"]
 
-                # 非监控时段：不取数，直接睡到下一个开盘
+                # 非监控时段（休市 / 节假日暂停 / 自定义告警时段外）：不取数，直接睡到下一个窗口开始
                 if not trading_calendar.is_monitor_window(now, schedule):
                     wait_seconds = trading_calendar.seconds_to_next_open(now, schedule)
                     self.current_interval = None
                     self.next_poll_at = time.time() + wait_seconds
-                    log.info("非监控时段，暂停检测，约 %s 后开盘", _human_wait(wait_seconds))
-                    if self._stop_event.wait(wait_seconds):
+                    log.info("非监控时段，暂停检测，约 %s 后恢复", _human_wait(wait_seconds))
+                    if self._sleep(wait_seconds):
                         break
                     continue
 
@@ -150,7 +170,7 @@ class MonitorEngine:
                 wait_seconds = max(interval - (time.time() - started), 1)
                 self.next_poll_at = time.time() + wait_seconds
                 log.info("等待 %d 秒后运行...", int(wait_seconds))
-                if self._stop_event.wait(wait_seconds):  # 可被 stop() 立即打断
+                if self._sleep(wait_seconds):  # 可被 stop()/wake() 立即打断
                     break
         except Exception as exc:  # noqa: BLE001
             log.exception("监控线程异常退出: %s", exc)

@@ -1,7 +1,7 @@
 {
   "app": {
     "name": "DataMonitor",
-    "version": "v2.4.0"
+    "version": "v2.5.0"
   },
   "sources": {
     "products": [
@@ -38,6 +38,8 @@
     "trading_interval_seconds": 60,
     "open_time": "09:10",
     "close_time": "02:30",
+    "alert_window": null,
+    "_alert_window_note": "自定义告警时段 [\"HH:MM\", \"HH:MM\"]，允许跨零点（如 [\"20:00\", \"02:30\"]），须落在日常开市 09:10 至次日 02:30 内；null 或缺省 = 全时段（跟随开市）。实际监测先看开市与节假日暂停窗口，再叠加本时段；由界面「参数设置」校验写入",
     "_time_note": "建行个人黄金积存交易时间：周一 09:10 至周六 02:30，每日 02:30-09:10 休市",
     "paused_windows": [
       ["2026-12-25 15:30", "2026-12-28 09:10"],

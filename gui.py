@@ -255,8 +255,8 @@ class MonitorApp:
                                 font=self.ui_font(SIZE_SMALL))
         quality.grid(row=len(products), column=0, columnspan=2, sticky="ew",
                      padx=4, pady=(12, 4))
-        for key, caption in [("source", "数据源"), ("updated", "最近更新"),
-                             ("next", "下次轮询")]:
+        for key, caption in [("source", "数据源"), ("window", "告警时段"),
+                             ("updated", "最近更新"), ("next", "下次轮询")]:
             row = tk.Frame(quality)
             row.pack(fill="x", padx=10, pady=4)
             tk.Label(row, text=caption, fg=COLOR_SUBTEXT, font=self.ui_font(SIZE_SMALL),
@@ -265,6 +265,8 @@ class MonitorApp:
                              font=self.ui_font(SIZE_SMALL), anchor="e")
             value.pack(side="right")
             self.quality_labels[key] = value
+        self.quality_labels["window"].config(
+            text=trading_calendar.alert_window_text(self.config.get("schedule") or {}))
 
         # 运行日志：wrap="word" 自动换行（面板窄且无横向滚动条，不换行会看不全）；
         # lmargin2 让续行缩进到消息起始列，换行内容与上一条记录一眼可分
@@ -342,11 +344,35 @@ class MonitorApp:
             entry.grid(row=row, column=1, sticky="e", pady=4)
             entries[key] = entry
 
-        tk.Label(body, text="保存后写入 config.json，下一轮取数起生效",
-                 fg=COLOR_SUBTEXT, font=self.ui_font(SIZE_SMALL)).grid(
-            row=len(PARAM_SPECS), column=0, columnspan=2, sticky="w", pady=(8, 8))
+        # 自定义告警时段：开始/结束两项，留空表示全时段（跟随开市）
+        schedule = self.config.get("schedule") or {}
+        window = schedule.get("alert_window") or []
+        window_start = window[0] if len(window) == 2 else ""
+        window_end = window[1] if len(window) == 2 else ""
+        alert_row = len(PARAM_SPECS)
+        for offset, (key, label, initial) in enumerate((
+                ("alert_start", "告警开始", window_start),
+                ("alert_end", "告警结束", window_end))):
+            tk.Label(body, text=label, fg=COLOR_TEXT, font=self.ui_font(SIZE_BODY),
+                     anchor="w").grid(row=alert_row + offset, column=0, sticky="w",
+                                      pady=4, padx=(0, 12))
+            entry = tk.Entry(body, font=self.mono_font(SIZE_BODY), width=12)
+            entry.insert(0, str(initial))
+            entry.grid(row=alert_row + offset, column=1, sticky="e", pady=4)
+            entries[key] = entry
+
+        hints = [
+            "格式 HH:MM（如 09:10、02:30）；两项都留空表示全时段（跟随开市）。",
+            "时段须落在日常开市 09:10–次日 02:30 内，可跨零点（如 20:00–02:30）。",
+            "保存后写入 config.json 并立即生效；实际监测仍先看开市与节假日暂停安排。",
+        ]
+        for index, text in enumerate(hints):
+            tk.Label(body, text=text, fg=COLOR_SUBTEXT, font=self.ui_font(SIZE_SMALL)).grid(
+                row=alert_row + 2 + index, column=0, columnspan=2, sticky="w",
+                pady=(8 if index == 0 else 0, 0))
         buttons = tk.Frame(body)
-        buttons.grid(row=len(PARAM_SPECS) + 1, column=0, columnspan=2, sticky="e")
+        buttons.grid(row=alert_row + 2 + len(hints), column=0, columnspan=2, sticky="e",
+                     pady=(8, 0))
         tk.Button(buttons, text="取消", font=self.ui_font(SIZE_BODY),
                   command=win.destroy).pack(side="right")
         tk.Button(buttons, text="保存", font=self.ui_font(SIZE_BODY),
@@ -357,7 +383,7 @@ class MonitorApp:
         self._settings_win = win
 
     def _save_settings(self, win, entries):
-        """校验并保存设置；写入失败时恢复内存中的旧值。"""
+        """校验并保存设置；任一参数或告警时段不合法则弹窗说明并整体拒绝更改。"""
         updates = []
         for section, key, label, cast, lo, hi in PARAM_SPECS:
             raw = entries[key].get().strip()
@@ -373,19 +399,41 @@ class MonitorApp:
                 return
             updates.append((section, key, label, value))
 
-        old = [(section, key, (self.config.get(section) or {}).get(key)) for section, key, _, _ in updates]
+        # 先校验告警时段：不合理则弹窗说明并拒绝整次修改（不写入文件）
+        schedule = self.config.setdefault("schedule", {})
+        try:
+            window = trading_calendar.parse_alert_window(
+                entries["alert_start"].get(), entries["alert_end"].get(), schedule)
+        except ValueError as exc:
+            messagebox.showerror("告警时段无效", str(exc), parent=win)
+            entries["alert_start"].focus_set()
+            return
+
+        had_window = "alert_window" in schedule
+        old_window = schedule.get("alert_window")
+        old = [(section, key, (self.config.get(section) or {}).get(key))
+               for section, key, _, _ in updates]
         for section, key, _label, value in updates:
             self.config.setdefault(section, {})[key] = value
+        schedule["alert_window"] = list(window) if window else None
         try:
             write_config(self.config_path, self.config)
         except OSError as exc:
             for section, key, old_value in old:
                 self.config.setdefault(section, {})[key] = old_value
+            if had_window:
+                schedule["alert_window"] = old_window
+            else:
+                schedule.pop("alert_window", None)
             messagebox.showerror("保存失败", f"写入配置失败：{exc}", parent=win)
             return
 
+        window_text = trading_calendar.alert_window_text(schedule)
+        self.quality_labels["window"].config(text=window_text)
+        if self.engine.is_running:
+            self.engine.wake()          # 立即按新时段重新判断，不必等原等待结束
         summary = "，".join(f"{label} {value}" for _, _, label, value in updates)
-        self._append_log("INFO", f"参数已保存：{summary}（下一轮取数起生效）")
+        self._append_log("INFO", f"参数已保存：{summary}，告警时段 {window_text}（立即生效）")
         win.destroy()
         self._settings_win = None
 
@@ -454,8 +502,8 @@ class MonitorApp:
             remain = max(0, int(engine.next_poll_at - time.time()))
             if engine.current_interval:      # 监控时段内
                 self.quality_labels["next"].config(text=f"{remain}s 后")
-            else:                            # 已暂停，等待下一个开盘
-                self.quality_labels["next"].config(text=f"距开盘 {remain // 60} 分")
+            else:                            # 已暂停，等待下一个监控窗口
+                self.quality_labels["next"].config(text=f"距恢复 {remain // 60} 分")
         elif engine.is_running:
             self.quality_labels["next"].config(text="取数中…")
         else:
@@ -468,8 +516,11 @@ class MonitorApp:
         if not engine.is_running:
             market, interval = "已暂停", "--"
         else:
-            if trading_calendar.is_monitor_window(datetime.now(), schedule):
+            now = datetime.now()
+            if trading_calendar.is_monitor_window(now, schedule):
                 market = "监控中"
+            elif trading_calendar.is_market_open(now, schedule):
+                market = "非告警时段"
             elif trading_calendar.is_trading_day(today, schedule):
                 market = "非监控时段"
             else:

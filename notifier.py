@@ -280,25 +280,30 @@ def _startup_fields(data, config, version, pid):
     open_time = schedule.get("open_time", "09:10")
     close_time = schedule.get("close_time", "02:30")
     today = datetime.now().date()
+    now = datetime.now()
 
     fields = [
-        ("启动时间", datetime.now().strftime("%Y.%m.%d %H:%M:%S")),
+        ("启动时间", now.strftime("%Y.%m.%d %H:%M:%S")),
         ("程序版本", f"DataMonitor {version} ｜ Python {platform.python_version()} ｜ PID {pid}"),
         ("监控标的", f"建设银行 {names}"),
         ("轮询频率",
          f"开市 {schedule.get('trading_interval_seconds')}s ｜ "
-         f"非交易时段暂停检测 ｜ "
+         f"告警时段外与休市期间暂停检测 ｜ "
          f"告警冷却 {alert_cfg.get('cooldown_seconds')}s"),
         ("交易时段",
          f"周一 {open_time} 至周六 {close_time}（每日 {close_time}-{open_time} 休市；"
          f"节假日按建行公告暂停）"),
+        ("告警时段", trading_calendar.alert_window_text(schedule)),
         ("今日交易日", trading_calendar.day_status_text(today, schedule)),
     ]
 
     if data:
         for quote in data.get("products", []):
             fields.append((quote["name"], _quote_line(quote)))
-    elif trading_calendar.is_monitor_window(datetime.now(), schedule):
+    elif (trading_calendar.is_market_open(now, schedule)
+          and not trading_calendar.in_alert_window(now, schedule)):
+        fields.append(("当前金价", "当前为非告警时段，未取数；进入告警时段后开始检测"))
+    elif trading_calendar.is_monitor_window(now, schedule):
         fields.append(("当前金价", "⚠ 本次启动取数失败，稍后重试"))
     else:
         fields.append(("当前金价", "非监控时段（休市），开盘后开始检测"))

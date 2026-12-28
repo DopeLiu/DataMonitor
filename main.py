@@ -34,6 +34,7 @@ def main():
              "、".join(f"{p.get('name', p.get('key'))}（{p.get('buy_label', '买入价')}）"
                       for p in products))
     log.info("通知渠道: %s", notifier.channel_status(config))
+    log.info("告警时段: %s", trading_calendar.alert_window_text(config["schedule"]))
     log.info("今日 %s 是否交易日: %s", today,
              trading_calendar.day_status_text(today, config["schedule"]))
     log.info("=" * 52)

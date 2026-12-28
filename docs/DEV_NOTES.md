@@ -94,6 +94,7 @@ NapCat --HTTP POST（127.0.0.1:3001）--> qq_bot.QueryServer
 | `trading_interval_seconds` | `60` | 开市时段内的取数间隔（1 分钟）；休市时段完全不取数 |
 | `open_time` | `09:10` | 每个交易日开盘时刻 |
 | `close_time` | `02:30` | 次日凌晨收盘（日切）时刻 |
+| `alert_window` | `null` | 自定义告警时段 `["HH:MM", "HH:MM"]`，允许跨零点（如 `["20:00", "02:30"]`），须落在日常开市时间内；`null`/缺省 = 全时段（跟随开市）。界面「参数设置」校验后写入 |
 | `paused_windows` | 见模板 | 建行公告的节假日暂停时段，`[["YYYY-MM-DD HH:MM", "YYYY-MM-DD HH:MM"], ...]`，起点含、终点不含 |
 | `holidays` | `[]` | 兜底：手工指定一整天休市的日期，如 `["2027-01-01"]` |
 
@@ -134,6 +135,7 @@ NapCat --HTTP POST（127.0.0.1:3001）--> qq_bot.QueryServer
 - 节假日：以 `schedule.paused_windows` 的官方暂停时段为准（起点含、终点不含），
   已含节前提前收盘（如 15:30）与节后 09:10 恢复。模板内置了 2026 圣诞、2026 年末至整个 2027 年的公告时段。
 - 兜底：`schedule.holidays` 可手工指定一整天休市的日期；已移除第三方日历库依赖。
+- 自定义告警时段：`schedule.alert_window` 由 `parse_alert_window()` 校验（仅按日常开市 09:10–次日 02:30 判断，可跨零点；不合法由界面弹窗说明并拒绝保存）。`is_monitor_window()` 先判开市/节假日暂停，再叠加 `in_alert_window()`，两者同时成立才取数与告警；时段外由 `seconds_to_next_open()` 睡到下一个窗口起点（可能是自定义时段起点）。查询服务不依赖监控窗口，仍实时取数。保存设置后 `MonitorEngine.wake()` 立即唤醒重新判断。
 - 交易日归属：`trading_date()` 将 09:10 之前的隔夜时段归入前一交易日，避免跨零点误重置极值。
 - 易存金交易时段在白天，包含在积存金时段内，故统一按积存金开市时段取数。
 
